@@ -41,17 +41,22 @@ final class VirtualDisplay {
     }
 
     /// HiDPI modes (in points). The first one is the active mode.
+    /// Keeps maxPixels tight to the selected mode (2x for Retina/HiDPI) so macOS marks
+    /// the chosen resolution as "(Default)" and avoids allocating an oversized framebuffer.
     private static func modes(pixelWidth: Int, pixelHeight: Int, refreshRate: Double,
                               looksLike: CGSize?) -> [SFDisplayMode] {
         let aspect = Double(pixelHeight) / Double(pixelWidth)
         func even(_ v: Double) -> Int { Int((v / 2).rounded()) * 2 }
 
+        let nativeHalfW = even(Double(pixelWidth) * 0.5)
+        let nativeHalfH = even(Double(nativeHalfW) * aspect)
+
         var sizes: [(Int, Int)] = []
-        if let l = looksLike { sizes.append((even(l.width), even(l.height))) }
-        // native/2 (pixel perfect), then progressively "more space" options.
-        for f in [0.5, 0.5625, 0.625, 0.75, 1.0] {
-            let w = even(Double(pixelWidth) * f)
-            sizes.append((w, even(Double(w) * aspect)))
+        if let l = looksLike {
+            sizes.append((even(l.width), even(l.height)))
+            sizes.append((nativeHalfW, nativeHalfH))
+        } else {
+            sizes.append((nativeHalfW, nativeHalfH))
         }
         var seen = Set<String>()
         var result: [SFDisplayMode] = []
