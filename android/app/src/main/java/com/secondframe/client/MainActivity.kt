@@ -70,10 +70,12 @@ class MainActivity : Activity() {
         val prefs = getPreferences(Context.MODE_PRIVATE)
         selectedMode = prefs.getString("mode", "usb") ?: "usb"
 
+        val maxContentW = kotlin.math.min(dp(920), resources.displayMetrics.widthPixels - dp(40))
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bgColor)
-            setPadding(dp(28), dp(22), dp(28), dp(22))
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = android.widget.FrameLayout.LayoutParams(maxContentW, -2, Gravity.CENTER_HORIZONTAL)
         }
 
         // Top Header
@@ -223,10 +225,14 @@ class MainActivity : Activity() {
         columns.addView(rightCol)
         page.addView(columns)
 
+        val hostWrapper = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(bgColor)
+            addView(page)
+        }
         setContentView(ScrollView(this).apply {
             setBackgroundColor(bgColor)
             isFillViewport = true
-            addView(page)
+            addView(hostWrapper)
         })
 
         selectMode(selectedMode)
@@ -255,9 +261,11 @@ class MainActivity : Activity() {
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = if (primary) 16f else 13.5f
+            textSize = if (primary) 15.5f else 13.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(fg)
+            minimumHeight = 0; minHeight = 0
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             background = roundedBg(fill, if (primary) 0 else borderColor, if (primary) 0 else 1, 12)
             setOnClickListener { onClick() }
         }

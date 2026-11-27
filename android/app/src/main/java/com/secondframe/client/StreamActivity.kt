@@ -126,51 +126,62 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
             visibility = View.GONE
         }
 
-        // Centered waiting / reconnect card with Back to Menu + Retry controls
+        // Centered waiting / reconnect card with fixed clean proportions
         waitingTitle = TextView(this).apply {
             text = "Connecting…"
-            textSize = 18f
+            textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
         waitingDetail = TextView(this).apply {
             text = "Starting session…"
-            textSize = 13f
+            textSize = 13.5f
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(16))
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(8), 0, dp(22))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
         val waitButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
         val backBtn = Button(this).apply {
             text = "← Back to Menu"
             isAllCaps = false
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = rounded(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
-            setPadding(dp(18), dp(8), dp(18), dp(8))
+            minimumHeight = 0; minHeight = 0
+            background = rounded(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 12)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnClickListener { exitToMenu() }
         }
         val retryBtn = Button(this).apply {
             text = "Retry"
             isAllCaps = false
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = rounded(Color.parseColor("#22A7F2"), 0, 10)
-            setPadding(dp(18), dp(8), dp(18), dp(8))
+            minimumHeight = 0; minHeight = 0
+            background = rounded(Color.parseColor("#22A7F2"), 0, 12)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnClickListener { conn?.close() }
         }
-        waitButtons.addView(backBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
-        waitButtons.addView(retryBtn, LinearLayout.LayoutParams(-2, -2))
+        waitButtons.addView(backBtn, LinearLayout.LayoutParams(0, dp(46), 1.2f).apply { marginEnd = dp(10) })
+        waitButtons.addView(retryBtn, LinearLayout.LayoutParams(0, dp(46), 0.8f))
 
         waitingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            background = rounded(Color.parseColor("#EB131B31"), Color.parseColor("#2A3B63"), 18)
-            setPadding(dp(32), dp(24), dp(32), dp(24))
+            background = rounded(Color.parseColor("#F2131B31"), Color.parseColor("#2A3B63"), 20)
+            setPadding(dp(28), dp(26), dp(28), dp(24))
+            elevation = dp(8).toFloat()
             addView(ProgressBar(this@StreamActivity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(12) }
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { bottomMargin = dp(14) }
             })
             addView(waitingTitle)
             addView(waitingDetail)
@@ -228,7 +239,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         root.addView(quickBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
             topMargin = dp(12); rightMargin = dp(12)
         })
-        root.addView(waitingCard, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        val cardW = min(dp(420), (resources.displayMetrics.widthPixels * 0.85f).toInt())
+        root.addView(waitingCard, FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER))
         setContentView(root)
 
         surfaceView.setOnTouchListener { v, ev -> onPointer(v, ev); true }

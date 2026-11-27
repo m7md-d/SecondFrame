@@ -10,10 +10,16 @@ import Foundation
 ///  - 4 fingers -> pinch/spread = Show Desktop
 final class InputInjector {
     enum OneFingerDrag: String { case mouse, scroll }
+    enum CursorReturnMode: String, Codable, CaseIterable, Identifiable {
+        case off = "Off"
+        case otherDisplays = "Other Displays Only"
+        case always = "Always (All Displays)"
+        var id: String { rawValue }
+    }
 
     var oneFingerDrag: OneFingerDrag = .mouse
-    /// When true, finger touches restore the macOS cursor to its previous position on another display.
-    var returnCursorAfterTouch: Bool = true
+    /// Controls whether finger touches restore the macOS cursor to its pre-touch location.
+    var cursorReturnMode: CursorReturnMode = .otherDisplays
     /// Global bounds (points) of the virtual display; updated by the session.
     var displayBounds: CGRect = .zero
     /// Optional: forward raw contacts to an alternative backend (virtual HID digitizer).
@@ -208,8 +214,10 @@ final class InputInjector {
         switch ev.action {
         case AMotion.actionDown:
             stopMomentum()
-            if returnCursorAfterTouch && savedCursor == nil, let cur = CGEvent(source: nil)?.location, !displayBounds.contains(cur) {
-                savedCursor = cur
+            if cursorReturnMode != .off && savedCursor == nil, let cur = CGEvent(source: nil)?.location {
+                if cursorReturnMode == .always || !displayBounds.contains(cur) {
+                    savedCursor = cur
+                }
             }
             contacts = [ap.id: loc]
             start = loc
@@ -425,7 +433,7 @@ final class InputInjector {
     }
 
     private func restoreCursorIfNeeded() {
-        guard returnCursorAfterTouch, let saved = savedCursor else { savedCursor = nil; return }
+        guard cursorReturnMode != .off, let saved = savedCursor else { savedCursor = nil; return }
         savedCursor = nil
         // Slight delay so the target window finishes processing the click before the cursor warps back.
         q.asyncAfter(deadline: .now() + 0.015) {
