@@ -299,7 +299,11 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        exitToMenu()
+        if (receivedVideo && conn != null && quickBar.visibility != View.VISIBLE) {
+            showQuickBar()
+        } else {
+            exitToMenu()
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -586,7 +590,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
             return
         }
         waitingCard.visibility = View.GONE
-        menuPill.visibility = View.VISIBLE
+        menuPill.visibility = View.GONE
         val anyMetric = showFps || showLatency || showRtt || showBitrate || showResolution
         overlay.visibility = if (showStats && anyMetric) View.VISIBLE else View.GONE
     }
