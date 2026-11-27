@@ -4,8 +4,10 @@ import Foundation
 
 /// Turns raw tablet pointer streams into macOS input:
 ///  - Stylus -> native tablet events (pressure, tilt, proximity, barrel button = right click)
-///  - 1 finger -> tap = click (double-tap = double-click), drag = mouse drag (or scroll), long-press = right click
+///  - 1 finger -> tap = click (double/triple-tap), drag = mouse drag (or scroll), long-press = right click
 ///  - 2 fingers -> continuous trackpad-style scroll with momentum, pinch = magnify, tap = right click
+///  - 3 fingers -> swipe left/right = switch Spaces, swipe up = Mission Control, swipe down = App Exposé
+///  - 4 fingers -> pinch/spread = Show Desktop
 final class InputInjector {
     enum OneFingerDrag: String { case mouse, scroll }
 
@@ -161,7 +163,7 @@ final class InputInjector {
 
     // MARK: - Touch gestures
 
-    private enum TouchState { case idle, pending, dragging, scrolling1, longPressed, twoFinger, ignoring }
+    private enum TouchState { case idle, pending, dragging, scrolling1, longPressed, twoFinger, threeFinger, ignoring }
     private enum TwoMode { case undecided, scroll, pinch }
 
     private var state: TouchState = .idle
@@ -176,13 +178,15 @@ final class InputInjector {
     private var lastCentroid = CGPoint.zero
     private var lastDistance: CGFloat = 0
     private var twoStartTime = Date()
+    private var threeStartCentroid = CGPoint.zero
+    private var threeTriggered = false
     private var velocitySamples: [(t: TimeInterval, d: CGPoint)] = []
 
     private let slop: CGFloat = 6           // points
     private let longPress: TimeInterval = 0.55
 
-    private func centroid() -> CGPoint {
-        let ps = Array(contacts.values.prefix(2))
+    private func centroid(limit: Int = 2) -> CGPoint {
+        let ps = Array(contacts.values.prefix(limit))
         guard !ps.isEmpty else { return .zero }
         return CGPoint(x: ps.map(\.x).reduce(0, +) / CGFloat(ps.count), y: ps.map(\.y).reduce(0, +) / CGFloat(ps.count))
     }
@@ -223,8 +227,13 @@ final class InputInjector {
                 twoStartTime = Date()
                 velocitySamples = []
                 mouse(.mouseMoved, twoStartCentroid)
-            } else if state == .twoFinger && contacts.count > 2 {
-                endTwoFinger(allowTap: false)
+            } else if (state == .twoFinger || state == .pending) && contacts.count == 3 {
+                if state == .twoFinger { endTwoFinger(allowTap: false) }
+                state = .threeFinger
+                threeStartCentroid = centroid(limit: 3)
+                threeTriggered = false
+            } else if contacts.count > 3 {
+                if state == .twoFinger { endTwoFinger(allowTap: false) }
                 state = .ignoring
             }
 
@@ -250,11 +259,14 @@ final class InputInjector {
                 scrollMove(to: loc)
             case .twoFinger:
                 twoFingerMove()
+            case .threeFinger:
+                threeFingerMove()
             default: break
             }
 
         case AMotion.actionPointerUp:
             if state == .twoFinger { endTwoFinger(allowTap: true); state = .ignoring }
+            else if state == .threeFinger { state = .ignoring }
             contacts.removeValue(forKey: ap.id)
 
         case AMotion.actionUp, AMotion.actionCancel:
@@ -311,6 +323,34 @@ final class InputInjector {
             gesture(phase: 4, magnification: 0, at: c)
         }
         twoMode = .undecided
+    }
+
+    /// 3-finger swipes: Left/Right = Switch macOS Spaces, Up = Mission Control, Down = App Exposé.
+    private func threeFingerMove() {
+        guard !threeTriggered else { return }
+        let c = centroid(limit: 3)
+        let dx = c.x - threeStartCentroid.x
+        let dy = c.y - threeStartCentroid.y
+        let threshold: CGFloat = 55
+        if abs(dx) > threshold || abs(dy) > threshold {
+            threeTriggered = true
+            if abs(dx) > abs(dy) {
+                // Natural swipe direction: swipe left -> next space right (Ctrl+Right)
+                sendKey(dx < 0 ? 124 : 123, flags: .maskControl)
+            } else {
+                // Swipe up -> Mission Control (Ctrl+Up), swipe down -> App Exposé (Ctrl+Down)
+                sendKey(dy < 0 ? 126 : 125, flags: .maskControl)
+            }
+        }
+    }
+
+    private func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else { return }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
     }
 
     // MARK: - Scrolling with momentum

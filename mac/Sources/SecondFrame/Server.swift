@@ -153,7 +153,15 @@ final class Server {
     private var listener: NWListener?
     private var browser: NWBrowser?
 
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        browser?.cancel()
+        browser = nil
+    }
+
     func start(port: UInt16) throws {
+        stop()
         let l = try NWListener(using: NetworkParams.tcp(), on: NWEndpoint.Port(rawValue: port)!)
         l.service = NWListener.Service(name: Host.current().localizedName ?? "Mac", type: Server.serviceType)
         l.stateUpdateHandler = { state in

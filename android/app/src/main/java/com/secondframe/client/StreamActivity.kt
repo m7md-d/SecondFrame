@@ -3,7 +3,10 @@ package com.secondframe.client
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -22,7 +25,10 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,9 +51,15 @@ import kotlin.math.min
 class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
     private lateinit var surfaceView: SurfaceView
     private lateinit var overlay: TextView
+    private lateinit var waitingCard: LinearLayout
+    private lateinit var waitingTitle: TextView
+    private lateinit var waitingDetail: TextView
+    private lateinit var quickBar: LinearLayout
+    private lateinit var menuPill: TextView
     private var decoder: VideoDecoder? = null
     @Volatile private var conn: Connection? = null
     @Volatile private var running = false
+    @Volatile private var lastActivityMs = 0L
     private var serverSocket: ServerSocket? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var nsdManager: NsdManager? = null
@@ -94,20 +106,129 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         }
         pickDisplayMode()
 
+        fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, radiusDp: Int = 14) = GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (stroke != 0) setStroke(dp(1), stroke)
+        }
+
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         surfaceView.holder.setFixedSize(panelW, panelH)
+
+        // Corner stats pill (hidden by default; controlled live from Mac)
         overlay = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x88000000.toInt())
-            textSize = 13f
-            setPadding(16, 8, 16, 8)
-            text = "Connecting…"
+            background = rounded(0xAA0A0F1E.toInt(), 0x44FFFFFF, 8)
+            textSize = 12f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
         }
+
+        // Centered waiting / reconnect card with Back to Menu + Retry controls
+        waitingTitle = TextView(this).apply {
+            text = "Connecting…"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        waitingDetail = TextView(this).apply {
+            text = "Starting session…"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(16))
+        }
+        val waitButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val backBtn = Button(this).apply {
+            text = "← Back to Menu"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = rounded(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            setOnClickListener { exitToMenu() }
+        }
+        val retryBtn = Button(this).apply {
+            text = "Retry"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = rounded(Color.parseColor("#22A7F2"), 0, 10)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            setOnClickListener { conn?.close() }
+        }
+        waitButtons.addView(backBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+        waitButtons.addView(retryBtn, LinearLayout.LayoutParams(-2, -2))
+
+        waitingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = rounded(Color.parseColor("#EB131B31"), Color.parseColor("#2A3B63"), 18)
+            setPadding(dp(32), dp(24), dp(32), dp(24))
+            addView(ProgressBar(this@StreamActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(12) }
+            })
+            addView(waitingTitle)
+            addView(waitingDetail)
+            addView(waitButtons)
+        }
+
+        // Subtle floating corner menu pill during active streaming
+        menuPill = TextView(this).apply {
+            text = "⋯"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0x99FFFFFF.toInt())
+            background = rounded(0x550A0F1E.toInt(), 0x33FFFFFF, 16)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            visibility = View.GONE
+            setOnClickListener { showQuickBar() }
+        }
+
+        // Floating quick-control bar (auto-hides after 4 seconds)
+        quickBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(0xDD131B31.toInt(), Color.parseColor("#2A3B63"), 14)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            addView(Button(this@StreamActivity).apply {
+                text = "← Menu"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                background = rounded(Color.parseColor("#1E293B"), 0, 8)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                setOnClickListener { exitToMenu() }
+            }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(8) })
+            addView(Button(this@StreamActivity).apply {
+                text = "Reconnect"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                background = rounded(Color.parseColor("#22A7F2"), 0, 8)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                setOnClickListener { quickBar.visibility = View.GONE; conn?.close() }
+            }, LinearLayout.LayoutParams(-2, dp(34)))
+        }
+
         val root = FrameLayout(this)
-        root.setBackgroundColor(Color.BLACK)
+        root.setBackgroundColor(Color.parseColor("#0A0F1E"))
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
-        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            topMargin = dp(12); leftMargin = dp(12)
+        })
+        root.addView(menuPill, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(12); rightMargin = dp(12)
+        })
+        root.addView(quickBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(12); rightMargin = dp(12)
+        })
+        root.addView(waitingCard, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         setContentView(root)
 
         surfaceView.setOnTouchListener { v, ev -> onPointer(v, ev); true }
@@ -159,11 +280,36 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
+    private val hideQuickBar = Runnable { quickBar.visibility = View.GONE }
+
+    private fun showQuickBar() {
+        quickBar.visibility = View.VISIBLE
+        quickBar.removeCallbacks(hideQuickBar)
+        quickBar.postDelayed(hideQuickBar, 4000)
+    }
+
+    private fun exitToMenu() {
+        running = false
+        conn?.close()
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+        finish()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        exitToMenu()
+    }
+
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
+        overlay.removeCallbacks(statsTick)
+        quickBar.removeCallbacks(hideQuickBar)
         unregisterTabletService()
         conn?.close()
         try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
         decoder?.release()
         decoder = null
     }
@@ -191,6 +337,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
                 pendingCipher = null
                 authenticated = (mode == "usb")
                 val connectedAt = SystemClock.uptimeMillis()
+                lastActivityMs = connectedAt
                 status(if (authenticated) "Connected — waiting for video…" else "Connected — authenticating…")
                 val c = Connection(s, this)
                 conn = c
@@ -325,6 +472,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
                 runOnUiThread { applyOverlayVisibility() }
             }
             Proto.VIDEO -> {
+                lastActivityMs = SystemClock.uptimeMillis()
                 if (!receivedVideo) {
                     receivedVideo = true
                     runOnUiThread { applyOverlayVisibility() }
@@ -337,6 +485,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
                 if (!ok) requestKeyframe()
             }
             Proto.PONG -> {
+                lastActivityMs = SystemClock.uptimeMillis()
                 val bb = ByteBuffer.wrap(buf, 0, len)
                 val t0 = bb.long
                 val mac = bb.long
@@ -368,7 +517,16 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     private fun pingLoop() {
         while (running) {
-            if (authenticated) conn?.send(Proto.PING, Proto.u64(nowUs()))
+            val c = conn
+            if (c != null && authenticated) {
+                val idleMs = SystemClock.uptimeMillis() - lastActivityMs
+                if (idleMs > 4500) {
+                    Log.w(TAG, "Heartbeat timeout (${idleMs}ms) — reconnecting")
+                    c.close()
+                } else {
+                    c.send(Proto.PING, Proto.u64(nowUs()))
+                }
+            }
             SystemClock.sleep(500)
         }
     }
@@ -409,8 +567,11 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         lastStatus = text
         runOnUiThread {
             if (!receivedVideo || conn == null) {
-                overlay.visibility = View.VISIBLE
-                overlay.text = text
+                waitingCard.visibility = View.VISIBLE
+                menuPill.visibility = View.GONE
+                overlay.visibility = View.GONE
+                waitingTitle.text = if (conn == null) "Waiting for Mac" else "Connecting…"
+                waitingDetail.text = text
             } else {
                 applyOverlayVisibility()
             }
@@ -419,9 +580,13 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     private fun applyOverlayVisibility() {
         if (conn == null || !receivedVideo) {
-            overlay.visibility = View.VISIBLE
+            waitingCard.visibility = View.VISIBLE
+            menuPill.visibility = View.GONE
+            overlay.visibility = View.GONE
             return
         }
+        waitingCard.visibility = View.GONE
+        menuPill.visibility = View.VISIBLE
         val anyMetric = showFps || showLatency || showRtt || showBitrate || showResolution
         overlay.visibility = if (showStats && anyMetric) View.VISIBLE else View.GONE
     }

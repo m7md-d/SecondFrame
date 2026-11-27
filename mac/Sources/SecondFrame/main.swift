@@ -44,6 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { @MainActor in self?.refreshUSBDevices(silent: true) }
         }
 
+        // Sleep / Wake resilience: cleanly close on sleep, restart listener & USB tunnel on wake.
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(handleWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+
         server.onConnection = { [weak self] c in
             DispatchQueue.main.async { self?.accept(c) }
         }
@@ -61,6 +66,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         state.refreshPermissions()
+    }
+
+    @objc private func handleWillSleep() {
+        Log.info("Mac going to sleep — closing active session cleanly")
+        session?.conn.close()
+    }
+
+    @objc private func handleDidWake() {
+        Log.info("Mac woke from sleep — restarting listener and refreshing devices")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.server.start(port: self.options.port)
+            } catch {
+                Log.info("Listener restart after wake failed: \(error)")
+            }
+            self.refreshPairingInfo()
+            self.refreshUSBDevices(silent: true)
+            // Re-establish adb reverse automatically if a USB tablet is plugged in.
+            if let adb = Self.findADB() {
+                let port = self.options.port
+                DispatchQueue.global(qos: .utility).async {
+                    _ = Self.runTool(adb, ["-d", "reverse", "tcp:\(port)", "tcp:\(port)"])
+                }
+            }
+        }
     }
 
     /// Triggers macOS permission dialogs after the app window is active so TCC doesn't suppress them.
