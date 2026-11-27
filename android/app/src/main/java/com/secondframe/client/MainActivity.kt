@@ -21,6 +21,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import java.net.NetworkInterface
 
@@ -36,6 +37,7 @@ class MainActivity : Activity() {
     private val amberColor = Color.parseColor("#F59E0B")
 
     private var selectedMode = "usb"
+    private var pinApp = false
     private val modeCards = mutableMapOf<String, LinearLayout>()
     private lateinit var hostField: EditText
     private lateinit var pairingBadge: TextView
@@ -69,6 +71,7 @@ class MainActivity : Activity() {
 
         val prefs = getPreferences(Context.MODE_PRIVATE)
         selectedMode = prefs.getString("mode", "usb") ?: "usb"
+        pinApp = prefs.getBoolean("pinApp", false)
 
         val maxContentW = kotlin.math.min(dp(920), resources.displayMetrics.widthPixels - dp(40))
         val page = LinearLayout(this).apply {
@@ -147,8 +150,40 @@ class MainActivity : Activity() {
             leftCol.addView(card)
         }
 
+        // Lock to Screen (App Pinning) option card
+        val pinCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(cardColor, borderColor, 1, 14)
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2); bottomMargin = dp(10) }
+        }
+        val pinTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pinTextCol.addView(TextView(this).apply {
+            text = "Lock to Screen (Pin App)"
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textPrimary)
+        })
+        pinTextCol.addView(TextView(this).apply {
+            text = "Require tablet PIN/biometrics to exit SecondFrame"
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setPadding(0, dp(2), 0, 0)
+        })
+        val pinSwitch = Switch(this).apply {
+            isChecked = pinApp
+            setOnCheckedChangeListener { _, checked ->
+                pinApp = checked
+                prefs.edit().putBoolean("pinApp", checked).apply()
+            }
+        }
+        pinCard.addView(pinTextCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
+        pinCard.addView(pinSwitch)
+        leftCol.addView(pinCard)
+
         val connectBtn = styledButton("Connect Now", accentColor, Color.WHITE, primary = true) { connect() }
-        connectBtn.layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) }
+        connectBtn.layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(4) }
         leftCol.addView(connectBtn)
 
         // RIGHT COLUMN: QR Pairing, Discovered Macs, Network/Hotspot
@@ -310,11 +345,12 @@ class MainActivity : Activity() {
             return
         }
         getPreferences(Context.MODE_PRIVATE).edit()
-            .putString("mode", selectedMode).putString("host", raw).apply()
+            .putString("mode", selectedMode).putString("host", raw).putBoolean("pinApp", pinApp).apply()
         startActivity(Intent(this, StreamActivity::class.java).apply {
             putExtra("mode", selectedMode)
             putExtra("host", if (selectedMode == "usb") "127.0.0.1" else host)
             putExtra("port", port)
+            putExtra("pinApp", pinApp)
         })
     }
 

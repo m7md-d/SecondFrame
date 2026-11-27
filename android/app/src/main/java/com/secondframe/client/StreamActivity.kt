@@ -2,6 +2,7 @@ package com.secondframe.client
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -70,6 +71,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
     private lateinit var mode: String
     private lateinit var host: String
     private var port = Proto.MAC_PORT
+    private var pinApp = false
     @Volatile private var showStats = false
     @Volatile private var showFps = true
     @Volatile private var showLatency = true
@@ -98,6 +100,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         mode = intent.getStringExtra("mode") ?: "usb"
         host = intent.getStringExtra("host") ?: "127.0.0.1"
         port = intent.getIntExtra("port", Proto.MAC_PORT)
+        pinApp = intent.getBooleanExtra("pinApp", false)
         showStats = intent.getBooleanExtra("stats", false)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -280,6 +283,17 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     // ---- Surface lifecycle
 
+    private fun isPinned(): Boolean {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+    }
+
+    private fun startPinIfRequested() {
+        if (pinApp && !isPinned()) {
+            try { startLockTask() } catch (e: Exception) { Log.w(TAG, "startLockTask: $e") }
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         holder.surface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
             Surface.CHANGE_FRAME_RATE_ALWAYS)
@@ -288,6 +302,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         Thread({ connectLoop() }, "sf-connect").start()
         Thread({ pingLoop() }, "sf-ping").start()
         overlay.postDelayed(statsTick, 1000)
+        startPinIfRequested()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -301,6 +316,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
     }
 
     private fun exitToMenu() {
+        if (isPinned()) return
         running = false
         conn?.close()
         startActivity(Intent(this, MainActivity::class.java).apply {
@@ -311,6 +327,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (isPinned()) return
         if (receivedVideo && conn != null && quickBar.visibility != View.VISIBLE) {
             showQuickBar()
         } else {
