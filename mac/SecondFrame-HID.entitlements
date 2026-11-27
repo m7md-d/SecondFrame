@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Required for CoreHID HIDVirtualDevice (Level-B virtual touch screen + pen).
+       Must be enabled for the App ID in your Apple Developer account and embedded
+       via a provisioning profile. -->
+  <key>com.apple.developer.hid.virtual.device</key>
+  <true/>
+</dict>
+</plist>

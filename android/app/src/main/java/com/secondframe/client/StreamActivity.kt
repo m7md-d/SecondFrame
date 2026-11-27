@@ -1,0 +1,380 @@
+package com.secondframe.client
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.graphics.Color
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Full-screen receiver: shows the Mac's virtual display and sends touch / stylus input back.
+ *
+ * Modes:
+ *  - usb:     connect to 127.0.0.1:38400 (requires `adb reverse tcp:38400 tcp:38400`)
+ *  - wifi:    connect to host:port (from Bonjour discovery or typed in)
+ *  - hotspot: listen on 38401; the Mac connects to us (tablet hosts the direct Wi-Fi link)
+ */
+class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var overlay: TextView
+    private var decoder: VideoDecoder? = null
+    @Volatile private var conn: Connection? = null
+    @Volatile private var running = false
+    private var serverSocket: ServerSocket? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private lateinit var mode: String
+    private lateinit var host: String
+    private var port = Proto.MAC_PORT
+    @Volatile private var showStats = false
+    @Volatile private var showFps = true
+    @Volatile private var showLatency = true
+    @Volatile private var showRtt = false
+    @Volatile private var showBitrate = false
+    @Volatile private var showResolution = false
+    @Volatile private var receivedVideo = false
+
+    private var panelW = 2560
+    private var panelH = 1600
+    private var refreshRate = 120f
+
+    // stats
+    private val frames = AtomicLong()
+    private val bytes = AtomicLong()
+    private val latencySumUs = AtomicLong()
+    @Volatile private var clockOffsetUs = Long.MIN_VALUE   // mac - tablet
+    @Volatile private var bestRttUs = Long.MAX_VALUE
+    @Volatile private var lastRttUs = 0L
+    @Volatile private var lastKeyframeRequest = 0L
+    private var lastPenTime = 0L
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        mode = intent.getStringExtra("mode") ?: "usb"
+        host = intent.getStringExtra("host") ?: "127.0.0.1"
+        port = intent.getIntExtra("port", Proto.MAC_PORT)
+        showStats = intent.getBooleanExtra("stats", false)
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        pickDisplayMode()
+
+        surfaceView = SurfaceView(this)
+        surfaceView.holder.addCallback(this)
+        surfaceView.holder.setFixedSize(panelW, panelH)
+        overlay = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x88000000.toInt())
+            textSize = 13f
+            setPadding(16, 8, 16, 8)
+            text = "Connecting…"
+        }
+        val root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+        root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        setContentView(root)
+
+        surfaceView.setOnTouchListener { v, ev -> onPointer(v, ev); true }
+        surfaceView.setOnHoverListener { v, ev -> onPointer(v, ev); true }
+        surfaceView.setOnGenericMotionListener { v, ev ->
+            if (ev.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) { onPointer(v, ev); true } else false
+        }
+
+        if (mode != "usb") {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "SecondFrame").apply { acquire() }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        window.insetsController?.let {
+            it.hide(WindowInsets.Type.systemBars())
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    /** Highest resolution, highest refresh rate mode supported by the display. */
+    private fun pickDisplayMode() {
+        val d = display ?: return
+        val best = d.supportedModes.maxWith(compareBy({ it.physicalWidth * it.physicalHeight }, { it.refreshRate }))
+        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+        panelW = max(best.physicalWidth, best.physicalHeight)
+        panelH = min(best.physicalWidth, best.physicalHeight)
+        refreshRate = best.refreshRate
+        Log.i(TAG, "display mode ${panelW}x$panelH @$refreshRate")
+    }
+
+    // ---- Surface lifecycle
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        holder.surface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+            Surface.CHANGE_FRAME_RATE_ALWAYS)
+        decoder = VideoDecoder(holder.surface) { pts -> onRendered(pts) }
+        running = true
+        Thread({ connectLoop() }, "sf-connect").start()
+        Thread({ pingLoop() }, "sf-ping").start()
+        overlay.postDelayed(statsTick, 1000)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        running = false
+        conn?.close()
+        try { serverSocket?.close() } catch (_: Exception) {}
+        decoder?.release()
+        decoder = null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        wifiLock?.release()
+    }
+
+    // ---- Networking
+
+    private fun connectLoop() {
+        Log.i(TAG, "connectLoop start: mode=$mode host=$host port=$port")
+        while (running) {
+            try {
+                val targetHost = host
+                val targetPort = port
+                val s = if (mode == "hotspot") acceptOne() else Socket().apply {
+                    connect(InetSocketAddress(targetHost, targetPort), 2000)
+                }
+                Log.i(TAG, "connected to $host:$port")
+                receivedVideo = false
+                val connectedAt = SystemClock.uptimeMillis()
+                status("Connected — waiting for video…")
+                val c = Connection(s, this)
+                conn = c
+                c.start()
+                c.send(Proto.HELLO, hello().toString().toByteArray())
+                synchronized(this) { while (running && conn === c) (this as Object).wait(500) }
+                // Avoid spinning in a tight reconnect loop if the Mac closed the session immediately.
+                if (running && SystemClock.uptimeMillis() - connectedAt < 1500) {
+                    SystemClock.sleep(1000)
+                }
+            } catch (e: Exception) {
+                if (!running) break
+                Log.w(TAG, "connectLoop failed: $e")
+                status(when (mode) {
+                    "usb" -> "Waiting for Mac over USB…\nRun on the Mac: adb reverse tcp:38400 tcp:38400\n($e)"
+                    "hotspot" -> "Waiting for the Mac to connect (port ${Proto.TABLET_PORT})…"
+                    else -> "Cannot reach $host:$port — retrying…"
+                }, force = true)
+                SystemClock.sleep(1000)
+            }
+        }
+    }
+
+    private fun acceptOne(): Socket {
+        val ss = serverSocket ?: ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(Proto.TABLET_PORT))
+            serverSocket = this
+        }
+        status("Waiting for the Mac to connect (port ${Proto.TABLET_PORT})…", force = true)
+        return ss.accept()
+    }
+
+    private fun hello(): JSONObject {
+        val dm = resources.displayMetrics
+        val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
+        return JSONObject().apply {
+            put("version", 1)
+            put("name", name)
+            put("deviceId", Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID))
+            put("width", panelW)
+            put("height", panelH)
+            put("refreshRate", refreshRate.toDouble())
+            put("xdpi", dm.xdpi.toDouble())
+            put("ydpi", dm.ydpi.toDouble())
+            put("codecs", JSONArray(VideoDecoder.supportedCodecs()))
+            put("transport", if (mode == "usb") "usb" else "wifi")
+        }
+    }
+
+    override fun onMessage(type: Int, buf: ByteArray, len: Int) {
+        when (type) {
+            Proto.CONFIGURE -> {
+                val j = JSONObject(String(buf, 0, len))
+                Log.i(TAG, "configure $j")
+                decoder?.configure(j.getString("codec"), j.getInt("width"), j.getInt("height"), j.getInt("fps"))
+                status("${j.getString("codec").uppercase()} ${j.getInt("width")}x${j.getInt("height")} @${j.getInt("fps")}")
+            }
+            Proto.OVERLAY_CONFIG -> {
+                val j = JSONObject(String(buf, 0, len))
+                showStats = j.optBoolean("enabled", false)
+                showFps = j.optBoolean("showFps", true)
+                showLatency = j.optBoolean("showLatency", true)
+                showRtt = j.optBoolean("showRtt", false)
+                showBitrate = j.optBoolean("showBitrate", false)
+                showResolution = j.optBoolean("showResolution", false)
+                runOnUiThread { applyOverlayVisibility() }
+            }
+            Proto.VIDEO -> {
+                if (!receivedVideo) {
+                    receivedVideo = true
+                    runOnUiThread { applyOverlayVisibility() }
+                }
+                val bb = ByteBuffer.wrap(buf, 0, len)
+                val flags = bb.get().toInt()
+                val pts = bb.long
+                bytes.addAndGet(len.toLong())
+                val ok = decoder?.feed(flags, pts, buf, 9, len - 9) ?: false
+                if (!ok) requestKeyframe()
+            }
+            Proto.PONG -> {
+                val bb = ByteBuffer.wrap(buf, 0, len)
+                val t0 = bb.long
+                val mac = bb.long
+                val t3 = nowUs()
+                val rtt = t3 - t0
+                lastRttUs = rtt
+                // Keep the offset from the lowest-RTT sample (most accurate), slowly forgetting it.
+                if (rtt <= bestRttUs) { bestRttUs = rtt; clockOffsetUs = mac - (t0 + t3) / 2 }
+                else bestRttUs += 50
+            }
+        }
+    }
+
+    override fun onClosed(error: Throwable?) {
+        synchronized(this) {
+            conn = null
+            (this as Object).notifyAll()
+        }
+        if (running) status("Disconnected — reconnecting…", force = true)
+    }
+
+    private fun requestKeyframe() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastKeyframeRequest > 250) {
+            lastKeyframeRequest = now
+            conn?.send(Proto.REQUEST_KEYFRAME)
+        }
+    }
+
+    private fun pingLoop() {
+        while (running) {
+            conn?.send(Proto.PING, Proto.u64(nowUs()))
+            SystemClock.sleep(500)
+        }
+    }
+
+    private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
+
+    private fun onRendered(ptsUs: Long) {
+        frames.incrementAndGet()
+        val off = clockOffsetUs
+        if (off != Long.MIN_VALUE) latencySumUs.addAndGet(nowUs() + off - ptsUs)
+    }
+
+    // ---- Input
+
+    private fun onPointer(v: View, ev: MotionEvent) {
+        val c = conn ?: return
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) v.requestUnbufferedDispatch(ev)
+        val isPen = (0 until ev.pointerCount).any {
+            val t = ev.getToolType(it)
+            t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+        }
+        if (isPen) lastPenTime = SystemClock.uptimeMillis()
+        val w = v.width.toFloat()
+        val h = v.height.toFloat()
+        // Send intermediate (batched) samples too: smoother pen strokes at the 240 Hz+ digitizer rate.
+        if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+            for (i in 0 until ev.historySize) c.send(Proto.INPUT, Proto.encodeInput(ev, action, w, h, i))
+        }
+        c.send(Proto.INPUT, Proto.encodeInput(ev, action, w, h))
+    }
+
+    // ---- Status / stats overlay
+
+    private var lastStatus = ""
+    private fun status(text: String, force: Boolean = false) {
+        if (!force && text == lastStatus) return
+        lastStatus = text
+        runOnUiThread {
+            if (!receivedVideo || conn == null) {
+                overlay.visibility = View.VISIBLE
+                overlay.text = text
+            } else {
+                applyOverlayVisibility()
+            }
+        }
+    }
+
+    private fun applyOverlayVisibility() {
+        if (conn == null || !receivedVideo) {
+            overlay.visibility = View.VISIBLE
+            return
+        }
+        val anyMetric = showFps || showLatency || showRtt || showBitrate || showResolution
+        overlay.visibility = if (showStats && anyMetric) View.VISIBLE else View.GONE
+    }
+
+    private val statsTick = object : Runnable {
+        override fun run() {
+            val f = frames.getAndSet(0)
+            val b = bytes.getAndSet(0)
+            val lat = latencySumUs.getAndSet(0)
+            if (conn != null && receivedVideo && showStats) {
+                val parts = mutableListOf<String>()
+                if (showResolution && lastStatus.isNotEmpty()) parts += lastStatus
+                if (showFps) parts += "$f fps"
+                if (showBitrate) parts += "%.1f Mbps".format(b * 8 / 1e6)
+                if (showLatency) {
+                    val latMs = if (f > 0 && clockOffsetUs != Long.MIN_VALUE) "%.1f ms".format(lat / f / 1000.0) else "–"
+                    parts += "lat $latMs"
+                }
+                if (showRtt) parts += "RTT %.1f ms".format(lastRttUs / 1000.0)
+                if (parts.isNotEmpty()) {
+                    overlay.visibility = View.VISIBLE
+                    overlay.text = parts.joinToString(" · ")
+                } else {
+                    overlay.visibility = View.GONE
+                }
+            }
+            if (running) overlay.postDelayed(this, 1000)
+        }
+    }
+
+    companion object { const val TAG = "SecondFrame" }
+}

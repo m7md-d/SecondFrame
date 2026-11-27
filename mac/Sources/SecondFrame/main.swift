@@ -1,0 +1,400 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let options = Options.parse(CommandLine.arguments)
+    let state = AppState()
+    let server = Server()
+    let displays = DisplayManager()
+    let injector = InputInjector()
+    var session: Session?
+    var hid: VirtualDigitizer?
+
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var mainWindow: NSWindow?
+    private var usbTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        injector.oneFingerDrag = options.touchDrag
+        state.oneFingerDrag = options.touchDrag
+
+        if !InputInjector.ensureAccessibilityPermission() {
+            Log.info("Accessibility permission not granted yet — touch/pen input will not work until it is.")
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            Log.info("Requesting Screen Recording permission…")
+            CGRequestScreenCaptureAccess()
+        }
+        state.refreshPermissions()
+        state.adbAvailable = Self.findADB() != nil
+        state.apkAvailable = Self.findAPK() != nil
+
+        if options.hidDigitizer {
+            hid = VirtualDigitizer()
+            if let hid {
+                state.hidActive = true
+                injector.rawSink = { ev, bounds in hid.handle(ev, displayBounds: bounds) }
+            }
+        }
+
+        wireStateCallbacks()
+        setupMenuBar()
+        setupMainWindow()
+        showMainWindow()
+        refreshUSBDevices()
+        usbTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshUSBDevices(silent: true) }
+        }
+
+        server.onConnection = { [weak self] c in
+            DispatchQueue.main.async { self?.accept(c) }
+        }
+        do {
+            try server.start(port: options.port)
+        } catch {
+            Log.info("Cannot listen on \(options.port): \(error)")
+        }
+        if let host = options.connectHost { connectOut(host) }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showMainWindow() }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false // Stay alive in the menu bar when the main window is closed.
+    }
+
+    // MARK: - Callbacks
+
+    private func wireStateCallbacks() {
+        state.onConnectUSB = { [weak self] device in
+            let serial = device?.adbSerial.trimmingCharacters(in: .whitespaces)
+            self?.setupUSBTunnel(serial: (serial?.isEmpty == false) ? serial : nil)
+        }
+        state.onConnectUSBSerial = { [weak self] serial in
+            self?.setupUSBTunnel(serial: serial)
+        }
+        state.onInstallAPK = { [weak self] serial, launchAfter in
+            self?.installAPK(serial: serial, launchAfter: launchAfter)
+        }
+        state.onRefreshUSB = { [weak self] in
+            self?.refreshUSBDevices(silent: false)
+        }
+        state.onConnectHotspot = { [weak self] in
+            self?.connectOut("gateway")
+        }
+        state.onConnectHost = { [weak self] host in
+            self?.connectOut(host)
+        }
+        state.onDisconnect = { [weak self] in
+            self?.session?.conn.close()
+        }
+        state.onOpenMainWindow = { [weak self] in
+            self?.showMainWindow()
+        }
+        state.onChangeDragMode = { [weak self] mode in
+            self?.injector.oneFingerDrag = mode
+        }
+        state.onChangeOverlay = { [weak self] overlay in
+            self?.session?.sendOverlayConfig(overlay)
+        }
+    }
+
+    // MARK: - Sessions
+
+    private func accept(_ c: FramedConnection) {
+        if let old = session { old.onEnd = nil; old.conn.close() }
+        Log.info("Tablet connecting from \(c.description)")
+        let s = Session(conn: c, options: options, displays: displays, injector: injector)
+
+        let fallbackOptions = options
+        let fallbackDrag = injector.oneFingerDrag
+        let fallbackOverlay = state.overlayConfig
+        s.resolveDevice = { [weak self] hello in
+            guard let self else { return (hello.name, fallbackOptions, fallbackDrag, fallbackOverlay) }
+            let saved = self.state.matchOrRegister(hello: hello)
+            var merged = self.options
+            if merged.looksLike == nil { merged.looksLike = saved.resolutionPreset.size }
+            if merged.fpsOverride == nil, saved.fpsOverride > 0 { merged.fpsOverride = saved.fpsOverride }
+            if merged.bitrateOverride == nil, saved.bitrateMbps > 0 { merged.bitrateOverride = saved.bitrateMbps * 1_000_000 }
+            if let c = VideoEncoder.Codec(rawValue: saved.codec) { merged.codec = c }
+            let drag = InputInjector.OneFingerDrag(rawValue: saved.touchDrag) ?? self.state.oneFingerDrag
+            self.state.oneFingerDrag = drag
+            self.state.overlayConfig = saved.overlay
+            return (saved.customName, merged, drag, saved.overlay)
+        }
+
+        s.onStatus = { [weak self] text in
+            DispatchQueue.main.async { self?.state.statusText = text }
+        }
+        s.onPermissionNeeded = { [weak self] in
+            guard let self else { return }
+            self.state.hasScreenRecording = false
+            self.state.lastActionMessage = "Enable SecondFrame in System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen."
+        }
+        s.onConnected = { [weak self] name, deviceId, transport, res in
+            guard let self else { return }
+            self.state.isConnected = true
+            self.state.activeDisplayName = name
+            self.state.activeDeviceId = deviceId
+            self.state.activeTransport = transport
+            self.state.activeResolution = res
+            self.state.lastActionMessage = ""
+            self.state.refreshPermissions()
+            self.updateStatusIcon(connected: true)
+        }
+        s.onStats = { [weak self] fps, mbps, dropped in
+            guard let self else { return }
+            self.state.liveFps = fps
+            self.state.liveMbps = mbps
+            self.state.liveDropped = dropped
+        }
+        s.onEnd = { [weak self, weak s] in
+            guard let self, self.session === s else { return }
+            self.session = nil
+            self.state.isConnected = false
+            self.state.activeDisplayName = ""
+            self.state.activeDeviceId = nil
+            self.state.activeTransport = ""
+            self.state.liveFps = 0
+            self.state.liveMbps = 0
+            self.state.statusText = "Waiting for tablet…"
+            self.updateStatusIcon(connected: false)
+        }
+        session = s
+        s.start()
+    }
+
+    private func connectOut(_ host: String) {
+        let target = host == "gateway" ? (Self.defaultGateway() ?? host) : host
+        state.lastActionMessage = "Connecting to \(target):\(options.tabletPort)…"
+        Log.info("Connecting to tablet at \(target):\(options.tabletPort)")
+        server.connect(host: target, port: options.tabletPort)
+    }
+
+    /// Scans connected USB Android devices and checks whether SecondFrame is installed on each.
+    private func refreshUSBDevices(silent: Bool = false) {
+        if !silent { state.isScanningUSB = true }
+        DispatchQueue.global(qos: .utility).async {
+            let adb = Self.findADB()
+            let apk = Self.findAPK()
+            guard let adb else {
+                DispatchQueue.main.async {
+                    self.state.adbAvailable = false
+                    self.state.apkAvailable = apk != nil
+                    self.state.usbDevices = []
+                    self.state.isScanningUSB = false
+                }
+                return
+            }
+            let res = Self.runTool(adb, ["devices", "-l"])
+            var found: [USBDevice] = []
+            for line in res.output.split(separator: "\n").dropFirst() {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                guard parts.count >= 2 else { continue }
+                let serial = String(parts[0])
+                let devState = String(parts[1])
+                if serial.hasPrefix("emulator-") { continue }
+                var model = ""
+                for p in parts.dropFirst(2) {
+                    if p.hasPrefix("model:") { model = String(p.dropFirst(6)) }
+                }
+                var installed = false
+                if devState == "device" {
+                    let pkg = Self.runTool(adb, ["-s", serial, "shell", "pm", "path", "com.secondframe.client"])
+                    installed = pkg.code == 0 && pkg.output.contains("package:")
+                }
+                found.append(USBDevice(serial: serial, model: model, state: devState, appInstalled: installed))
+            }
+            DispatchQueue.main.async {
+                self.state.adbAvailable = true
+                self.state.apkAvailable = apk != nil
+                if self.state.usbDevices != found { self.state.usbDevices = found }
+                self.state.isScanningUSB = false
+            }
+        }
+    }
+
+    /// Installs the bundled SecondFrame APK onto the USB tablet, optionally connecting right after.
+    private func installAPK(serial: String?, launchAfter: Bool) {
+        guard !state.isInstallingAPK else { return }
+        guard let adb = Self.findADB() else {
+            state.lastActionMessage = "adb not found. Install Android platform-tools first."
+            return
+        }
+        guard let apk = Self.findAPK() else {
+            state.lastActionMessage = "SecondFrame.apk not found. Rebuild the Android app first."
+            return
+        }
+        state.isInstallingAPK = true
+        state.lastActionMessage = "Installing SecondFrame on tablet…"
+        let targetArgs = (serial?.isEmpty == false) ? ["-s", serial!] : ["-d"]
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Self.runTool(adb, targetArgs + ["install", "-r", apk])
+            DispatchQueue.main.async {
+                self.state.isInstallingAPK = false
+                if r.code == 0 && r.output.contains("Success") {
+                    self.state.lastActionMessage = "SecondFrame installed on tablet."
+                    self.refreshUSBDevices(silent: true)
+                    if launchAfter { self.setupUSBTunnel(serial: serial) }
+                } else {
+                    self.state.lastActionMessage = "Install failed: \(r.output.isEmpty ? "Check USB debugging on tablet" : r.output)"
+                }
+            }
+        }
+    }
+
+    /// Runs `adb reverse` and launches the Android client in USB mode in the background.
+    private func setupUSBTunnel(serial: String?) {
+        let port = options.port
+        state.lastActionMessage = "Setting up USB tunnel (adb)…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let adb = Self.findADB() else {
+                DispatchQueue.main.async {
+                    self.state.lastActionMessage = "adb not found. Install Android platform-tools or run ./scripts/usb.sh."
+                }
+                return
+            }
+            let targetArgs = (serial?.isEmpty == false) ? ["-s", serial!] : ["-d"]
+            // Check if the companion app is installed before launching.
+            let pkg = Self.runTool(adb, targetArgs + ["shell", "pm", "path", "com.secondframe.client"])
+            if pkg.code == 0 && !pkg.output.contains("package:") {
+                DispatchQueue.main.async {
+                    self.state.lastActionMessage = "SecondFrame app is not installed on this tablet — click Install App to install it."
+                    self.refreshUSBDevices(silent: true)
+                }
+                return
+            }
+            let r1 = Self.runTool(adb, targetArgs + ["reverse", "tcp:\(port)", "tcp:\(port)"])
+            guard r1.code == 0 else {
+                DispatchQueue.main.async {
+                    self.state.lastActionMessage = "USB setup failed: \(r1.output.isEmpty ? "No USB tablet detected" : r1.output)"
+                }
+                return
+            }
+            _ = Self.runTool(adb, targetArgs + ["shell", "am", "start", "-n",
+                                                "com.secondframe.client/.StreamActivity",
+                                                "--es", "mode", "usb", "--ez", "stats", "false"])
+            DispatchQueue.main.async {
+                self.state.lastActionMessage = "USB tunnel ready — waiting for tablet…"
+            }
+        }
+    }
+
+    private static func findAPK() -> String? {
+        if let bundled = Bundle.main.path(forResource: "SecondFrame", ofType: "apk"),
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+        // Development fallback relative to repo root
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let repoGuess = exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("android/app/build/outputs/apk/debug/app-debug.apk").path
+        if FileManager.default.fileExists(atPath: repoGuess) { return repoGuess }
+        return nil
+    }
+
+    private static func findADB() -> String? {
+        let candidates = [
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk/platform-tools/adb").path,
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func runTool(_ path: String, _ args: [String]) -> (code: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return (p.terminationStatus, String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+
+    /// When the Mac is joined to the tablet's hotspot, the tablet is the default gateway.
+    static func defaultGateway() -> String? {
+        let r = runTool("/sbin/route", ["-n", "get", "default"])
+        for line in r.output.split(separator: "\n") {
+            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == "gateway" { return parts[1] }
+        }
+        return nil
+    }
+
+    // MARK: - Main Window & Menu Bar Popover
+
+    private func setupMainWindow() {
+        let hosting = NSHostingController(rootView: MainWindowView(state: state))
+        let w = NSWindow(contentViewController: hosting)
+        w.title = "SecondFrame"
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        w.setContentSize(NSSize(width: 780, height: 520))
+        w.center()
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        mainWindow = w
+    }
+
+    private func showMainWindow() {
+        if mainWindow == nil { setupMainWindow() }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusIcon(connected: false)
+        if let button = statusItem.button {
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+        }
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = NSHostingController(
+            rootView: MenuBarPopoverView(state: state) { [weak p] in p?.performClose(nil) }
+        )
+        popover = p
+    }
+
+    private func updateStatusIcon(connected: Bool) {
+        let symbol = connected ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle"
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "SecondFrame")
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            state.refreshPermissions()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+}
+
+setvbuf(stdout, nil, _IOLBF, 0)
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.regular)
+    app.run()
+}

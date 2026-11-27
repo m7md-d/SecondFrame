@@ -1,0 +1,406 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Turns raw tablet pointer streams into macOS input:
+///  - Stylus -> native tablet events (pressure, tilt, proximity, barrel button = right click)
+///  - 1 finger -> tap = click (double-tap = double-click), drag = mouse drag (or scroll), long-press = right click
+///  - 2 fingers -> continuous trackpad-style scroll with momentum, pinch = magnify, tap = right click
+final class InputInjector {
+    enum OneFingerDrag: String { case mouse, scroll }
+
+    var oneFingerDrag: OneFingerDrag = .mouse
+    /// Global bounds (points) of the virtual display; updated by the session.
+    var displayBounds: CGRect = .zero
+    /// Optional: forward raw contacts to an alternative backend (virtual HID digitizer).
+    var rawSink: ((InputEvent, CGRect) -> Bool)?
+
+    private let q = DispatchQueue(label: "sf.input", qos: .userInteractive)
+    private let src = CGEventSource(stateID: .hidSystemState)
+
+    static func ensureAccessibilityPermission() -> Bool {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
+    func handle(_ ev: InputEvent) {
+        q.async { self.process(ev) }
+    }
+
+    // MARK: - Dispatch
+
+    private func process(_ ev: InputEvent) {
+        let bounds = displayBounds
+        guard bounds.width > 0, let ap = ev.actionPointer else { return }
+        if let sink = rawSink, sink(ev, bounds) { return }
+
+        switch ap.tool {
+        case AMotion.toolStylus, AMotion.toolEraser:
+            lastPenActivity = Date()
+            pen(ev, ap)
+        case AMotion.toolFinger:
+            // Palm rejection: ignore fingers while the pen is near the screen.
+            if penInProximity || Date().timeIntervalSince(lastPenActivity) < 0.3 { return }
+            touch(ev)
+        default:
+            pen(ev, ap) // mouse etc.: behave like a pointer
+        }
+    }
+
+    private func point(_ p: InputPointer) -> CGPoint {
+        let b = displayBounds
+        let x = min(max(p.x, 0), 0.9999), y = min(max(p.y, 0), 0.9999)
+        return CGPoint(x: b.minX + x * b.width, y: b.minY + y * b.height)
+    }
+
+    // MARK: - Pen
+
+    private var penInProximity = false
+    private var penEraser = false
+    private var penButton: CGMouseButton? = nil
+    private var lastPenActivity = Date.distantPast
+    private let deviceID: Int64 = 0x5346
+
+    private func pen(_ ev: InputEvent, _ p: InputPointer) {
+        let loc = point(p)
+        let eraser = p.tool == AMotion.toolEraser
+        let barrel = ev.buttons & (AMotion.buttonStylusPrimary | AMotion.buttonStylusSecondary) != 0
+        let pressure = max(0, min(1, p.pressure))
+        // Android tilt is the angle from perpendicular, orientation the azimuth. Convert to -1...1 tilt X/Y.
+        let tiltX = sin(p.tilt) * sin(p.orientation)
+        let tiltY = -sin(p.tilt) * cos(p.orientation)
+
+        func ensureProximity() {
+            if !penInProximity || penEraser != eraser {
+                if penInProximity { proximity(false, eraser: penEraser) }
+                proximity(true, eraser: eraser)
+                penInProximity = true
+                penEraser = eraser
+            }
+        }
+
+        switch ev.action {
+        case AMotion.actionHoverEnter, AMotion.actionHoverMove:
+            ensureProximity()
+            tabletMouse(.mouseMoved, loc, button: .left, pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0)
+        case AMotion.actionHoverExit:
+            if penInProximity { proximity(false, eraser: penEraser); penInProximity = false }
+        case AMotion.actionDown:
+            ensureProximity()
+            let button: CGMouseButton = barrel ? .right : .left
+            penButton = button
+            tabletMouse(button == .left ? .leftMouseDown : .rightMouseDown, loc, button: button,
+                        pressure: button == .left ? max(pressure, 0.01) : 1, tiltX: tiltX, tiltY: tiltY,
+                        buttons: button == .left ? 1 : 2, clickState: clickCount(at: loc))
+        case AMotion.actionMove:
+            guard let b = penButton else { return }
+            tabletMouse(b == .left ? .leftMouseDragged : .rightMouseDragged, loc, button: b,
+                        pressure: b == .left ? max(pressure, 0.01) : 1, tiltX: tiltX, tiltY: tiltY,
+                        buttons: b == .left ? 1 : 2, clickState: lastClickCount)
+        case AMotion.actionUp, AMotion.actionCancel:
+            guard let b = penButton else { return }
+            penButton = nil
+            tabletMouse(b == .left ? .leftMouseUp : .rightMouseUp, loc, button: b,
+                        pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0, clickState: lastClickCount)
+        default: break
+        }
+    }
+
+    private func tabletMouse(_ type: CGEventType, _ loc: CGPoint, button: CGMouseButton, pressure: Double,
+                             tiltX: Double, tiltY: Double, buttons: Int64, clickState: Int64 = 1) {
+        guard let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
+        e.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+        e.setIntegerValueField(.mouseEventClickState, value: clickState)
+        e.setDoubleValueField(.mouseEventPressure, value: pressure)
+        e.setIntegerValueField(.tabletEventPointX, value: Int64(loc.x * 100))
+        e.setIntegerValueField(.tabletEventPointY, value: Int64(loc.y * 100))
+        e.setIntegerValueField(.tabletEventPointPressure, value: Int64(pressure * 65535))
+        e.setDoubleValueField(.tabletEventTiltX, value: tiltX)
+        e.setDoubleValueField(.tabletEventTiltY, value: tiltY)
+        e.setIntegerValueField(.tabletEventPointButtons, value: buttons)
+        e.setIntegerValueField(.tabletEventDeviceID, value: deviceID)
+        e.post(tap: .cghidEventTap)
+    }
+
+    private func proximity(_ enter: Bool, eraser: Bool) {
+        guard let e = CGEvent(source: src) else { return }
+        e.type = .tabletProximity
+        e.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletProximity.rawValue))
+        e.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A)
+        e.setIntegerValueField(.tabletProximityEventTabletID, value: 1)
+        e.setIntegerValueField(.tabletProximityEventPointerID, value: eraser ? 2 : 1)
+        e.setIntegerValueField(.tabletProximityEventDeviceID, value: deviceID)
+        e.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 1)
+        e.setIntegerValueField(.tabletProximityEventVendorPointerType, value: eraser ? 0x080A : 0x0802)
+        e.setIntegerValueField(.tabletProximityEventVendorPointerSerialNumber, value: 1)
+        e.setIntegerValueField(.tabletProximityEventVendorUniqueID, value: 0x5346)
+        // device id | abs x | abs y | buttons | tilt x | tilt y | pressure
+        e.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x05C7)
+        e.setIntegerValueField(.tabletProximityEventPointerType, value: eraser ? 3 : 1)
+        e.setIntegerValueField(.tabletProximityEventEnterProximity, value: enter ? 1 : 0)
+        e.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Click counting (double / triple click)
+
+    private var lastClickTime = Date.distantPast
+    private var lastClickPos = CGPoint.zero
+    private var lastClickCount: Int64 = 1
+
+    private func clickCount(at p: CGPoint) -> Int64 {
+        let now = Date()
+        if now.timeIntervalSince(lastClickTime) < NSEvent.doubleClickInterval && hypot(p.x - lastClickPos.x, p.y - lastClickPos.y) < 16 {
+            lastClickCount = min(lastClickCount + 1, 3)
+        } else {
+            lastClickCount = 1
+        }
+        lastClickTime = now
+        lastClickPos = p
+        return lastClickCount
+    }
+
+    // MARK: - Touch gestures
+
+    private enum TouchState { case idle, pending, dragging, scrolling1, longPressed, twoFinger, ignoring }
+    private enum TwoMode { case undecided, scroll, pinch }
+
+    private var state: TouchState = .idle
+    private var contacts: [Int: CGPoint] = [:]
+    private var start = CGPoint.zero
+    private var startTime = Date()
+    private var generation = 0
+
+    private var twoMode: TwoMode = .undecided
+    private var twoStartCentroid = CGPoint.zero
+    private var twoStartDistance: CGFloat = 0
+    private var lastCentroid = CGPoint.zero
+    private var lastDistance: CGFloat = 0
+    private var twoStartTime = Date()
+    private var velocitySamples: [(t: TimeInterval, d: CGPoint)] = []
+
+    private let slop: CGFloat = 6           // points
+    private let longPress: TimeInterval = 0.55
+
+    private func centroid() -> CGPoint {
+        let ps = Array(contacts.values.prefix(2))
+        guard !ps.isEmpty else { return .zero }
+        return CGPoint(x: ps.map(\.x).reduce(0, +) / CGFloat(ps.count), y: ps.map(\.y).reduce(0, +) / CGFloat(ps.count))
+    }
+
+    private func spread() -> CGFloat {
+        let ps = Array(contacts.values.prefix(2))
+        guard ps.count == 2 else { return 0 }
+        return hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y)
+    }
+
+    private func touch(_ ev: InputEvent) {
+        for p in ev.pointers where p.tool == AMotion.toolFinger { contacts[p.id] = point(p) }
+        let ap = ev.actionPointer!
+        let loc = point(ap)
+
+        switch ev.action {
+        case AMotion.actionDown:
+            stopMomentum()
+            contacts = [ap.id: loc]
+            start = loc
+            startTime = Date()
+            state = .pending
+            mouse(.mouseMoved, loc)
+            generation += 1
+            let g = generation
+            q.asyncAfter(deadline: .now() + longPress) { [weak self] in
+                guard let self, self.generation == g, self.state == .pending else { return }
+                self.state = .longPressed
+                self.click(.right, at: self.start, count: 1)
+            }
+
+        case AMotion.actionPointerDown:
+            if state == .pending && contacts.count == 2 {
+                state = .twoFinger
+                twoMode = .undecided
+                twoStartCentroid = centroid(); lastCentroid = twoStartCentroid
+                twoStartDistance = spread(); lastDistance = twoStartDistance
+                twoStartTime = Date()
+                velocitySamples = []
+                mouse(.mouseMoved, twoStartCentroid)
+            } else if state == .twoFinger && contacts.count > 2 {
+                endTwoFinger(allowTap: false)
+                state = .ignoring
+            }
+
+        case AMotion.actionMove:
+            switch state {
+            case .pending:
+                if hypot(loc.x - start.x, loc.y - start.y) > slop {
+                    if oneFingerDrag == .scroll {
+                        state = .scrolling1
+                        lastCentroid = start
+                        velocitySamples = []
+                        scroll(phase: 1, delta: .zero, at: start)
+                        scrollMove(to: loc)
+                    } else {
+                        state = .dragging
+                        mouse(.leftMouseDown, start, clickState: clickCount(at: start))
+                        mouse(.leftMouseDragged, loc, clickState: lastClickCount)
+                    }
+                }
+            case .dragging:
+                mouse(.leftMouseDragged, loc, clickState: lastClickCount)
+            case .scrolling1:
+                scrollMove(to: loc)
+            case .twoFinger:
+                twoFingerMove()
+            default: break
+            }
+
+        case AMotion.actionPointerUp:
+            if state == .twoFinger { endTwoFinger(allowTap: true); state = .ignoring }
+            contacts.removeValue(forKey: ap.id)
+
+        case AMotion.actionUp, AMotion.actionCancel:
+            let cancel = ev.action == AMotion.actionCancel
+            switch state {
+            case .pending where !cancel:
+                let n = clickCount(at: start)
+                click(.left, at: start, count: n)
+            case .dragging:
+                mouse(.leftMouseUp, loc, clickState: lastClickCount)
+            case .scrolling1:
+                endScroll(at: loc)
+            case .twoFinger:
+                endTwoFinger(allowTap: !cancel)
+            default: break
+            }
+            state = .idle
+            contacts = [:]
+            generation += 1
+
+        default: break
+        }
+    }
+
+    private func twoFingerMove() {
+        let c = centroid(), d = spread()
+        if twoMode == .undecided {
+            if abs(d - twoStartDistance) > 24 {
+                twoMode = .pinch
+                gesture(phase: 1, magnification: 0, at: c)
+            } else if hypot(c.x - twoStartCentroid.x, c.y - twoStartCentroid.y) > slop {
+                twoMode = .scroll
+                scroll(phase: 1, delta: .zero, at: c)
+            }
+        }
+        switch twoMode {
+        case .scroll:
+            scrollMove(to: c)
+        case .pinch:
+            if lastDistance > 0 { gesture(phase: 2, magnification: Double(d / lastDistance - 1), at: c) }
+            lastDistance = d
+        case .undecided: break
+        }
+    }
+
+    private func endTwoFinger(allowTap: Bool) {
+        let c = lastCentroid
+        switch twoMode {
+        case .undecided:
+            if allowTap && Date().timeIntervalSince(twoStartTime) < 0.35 { click(.right, at: twoStartCentroid, count: 1) }
+        case .scroll:
+            endScroll(at: c)
+        case .pinch:
+            gesture(phase: 4, magnification: 0, at: c)
+        }
+        twoMode = .undecided
+    }
+
+    // MARK: - Scrolling with momentum
+
+    private var scrollRemainder = CGPoint.zero
+    private var momentumTimer: DispatchSourceTimer?
+
+    private func scrollMove(to c: CGPoint) {
+        let d = CGPoint(x: c.x - lastCentroid.x, y: c.y - lastCentroid.y)
+        lastCentroid = c
+        let now = Date().timeIntervalSinceReferenceDate
+        velocitySamples.append((now, d))
+        velocitySamples.removeAll { now - $0.t > 0.08 }
+        scroll(phase: 2, delta: d, at: c)
+    }
+
+    private func endScroll(at c: CGPoint) {
+        scroll(phase: 4, delta: .zero, at: c)
+        guard let first = velocitySamples.first else { return }
+        let span = max(Date().timeIntervalSinceReferenceDate - first.t, 1.0 / 120)
+        let sum = velocitySamples.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.d.x, y: $0.y + $1.d.y) }
+        var v = CGPoint(x: sum.x / span, y: sum.y / span) // points / s
+        guard hypot(v.x, v.y) > 150 else { return }
+
+        let t = DispatchSource.makeTimerSource(queue: q)
+        var first_ = true
+        t.schedule(deadline: .now(), repeating: 1.0 / 120)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            v = CGPoint(x: v.x * 0.955, y: v.y * 0.955)
+            if hypot(v.x, v.y) < 20 { self.scroll(phase: 0, momentum: 3, delta: .zero, at: c); self.stopMomentum(); return }
+            self.scroll(phase: 0, momentum: first_ ? 1 : 2, delta: CGPoint(x: v.x / 120, y: v.y / 120), at: c)
+            first_ = false
+        }
+        momentumTimer = t
+        t.resume()
+    }
+
+    private func stopMomentum() {
+        momentumTimer?.cancel()
+        momentumTimer = nil
+    }
+
+    /// Continuous (trackpad-like) pixel scroll. Content follows the finger.
+    private func scroll(phase: Int64, momentum: Int64 = 0, delta: CGPoint, at loc: CGPoint) {
+        scrollRemainder.x += delta.x
+        scrollRemainder.y += delta.y
+        let ix = scrollRemainder.x.rounded(.towardZero), iy = scrollRemainder.y.rounded(.towardZero)
+        scrollRemainder.x -= ix; scrollRemainder.y -= iy
+        guard let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
+                              wheel1: Int32(iy), wheel2: Int32(ix), wheel3: 0) else { return }
+        e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(delta.y))
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(delta.x))
+        e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(iy))
+        e.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(ix))
+        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
+        e.location = loc
+        e.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Magnify (pinch). Uses undocumented gesture event fields; best effort.
+
+    private static func field(_ raw: UInt32) -> CGEventField { unsafeBitCast(raw, to: CGEventField.self) }
+
+    private func gesture(phase: Int64, magnification: Double, at loc: CGPoint) {
+        guard let e = CGEvent(source: nil) else { return }
+        e.setIntegerValueField(Self.field(55), value: 29)        // kCGSEventTypeField = NSEventTypeGesture
+        e.setIntegerValueField(Self.field(110), value: 8)        // gesture HID type: zoom / magnify
+        e.setDoubleValueField(Self.field(113), value: magnification)
+        e.setIntegerValueField(Self.field(132), value: phase)    // 1 began, 2 changed, 4 ended
+        e.location = loc
+        e.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Mouse helpers
+
+    private func mouse(_ type: CGEventType, _ loc: CGPoint, button: CGMouseButton = .left, clickState: Int64 = 1) {
+        guard let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
+        e.setIntegerValueField(.mouseEventClickState, value: clickState)
+        e.post(tap: .cghidEventTap)
+    }
+
+    private func click(_ button: CGMouseButton, at loc: CGPoint, count: Int64) {
+        let (down, up): (CGEventType, CGEventType) = button == .left ? (.leftMouseDown, .leftMouseUp) : (.rightMouseDown, .rightMouseUp)
+        mouse(.mouseMoved, loc)
+        mouse(down, loc, button: button, clickState: count)
+        mouse(up, loc, button: button, clickState: count)
+    }
+}
+
+import AppKit
