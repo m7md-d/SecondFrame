@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.graphics.Color
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -48,6 +50,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
     @Volatile private var running = false
     private var serverSocket: ServerSocket? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdRegListener: NsdManager.RegistrationListener? = null
+    private var pendingCipher: SessionCipher? = null
+    @Volatile private var authenticated = false
 
     private lateinit var mode: String
     private lateinit var host: String
@@ -155,6 +161,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
+        unregisterTabletService()
         conn?.close()
         try { serverSocket?.close() } catch (_: Exception) {}
         decoder?.release()
@@ -172,19 +179,25 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         Log.i(TAG, "connectLoop start: mode=$mode host=$host port=$port")
         while (running) {
             try {
-                val targetHost = host
                 val targetPort = port
-                val s = if (mode == "hotspot") acceptOne() else Socket().apply {
-                    connect(InetSocketAddress(targetHost, targetPort), 2000)
+                val s = if (mode == "hotspot") {
+                    acceptOne()
+                } else {
+                    val candidates = host.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    connectAny(candidates.ifEmpty { listOf("127.0.0.1") }, targetPort)
                 }
-                Log.i(TAG, "connected to $host:$port")
+                Log.i(TAG, "connected to ${s.inetAddress.hostAddress}:$targetPort")
                 receivedVideo = false
+                pendingCipher = null
+                authenticated = (mode == "usb")
                 val connectedAt = SystemClock.uptimeMillis()
-                status("Connected — waiting for video…")
+                status(if (authenticated) "Connected — waiting for video…" else "Connected — authenticating…")
                 val c = Connection(s, this)
                 conn = c
                 c.start()
-                c.send(Proto.HELLO, hello().toString().toByteArray())
+                if (authenticated) {
+                    c.send(Proto.HELLO, hello().toString().toByteArray())
+                }
                 synchronized(this) { while (running && conn === c) (this as Object).wait(500) }
                 // Avoid spinning in a tight reconnect loop if the Mac closed the session immediately.
                 if (running && SystemClock.uptimeMillis() - connectedAt < 1500) {
@@ -203,14 +216,53 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
         }
     }
 
+    private fun connectAny(hosts: List<String>, targetPort: Int): Socket {
+        var lastErr: Exception? = null
+        for (h in hosts) {
+            try {
+                return Socket().apply { connect(InetSocketAddress(h, targetPort), 1800) }
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: java.io.IOException("No reachable host")
+    }
+
     private fun acceptOne(): Socket {
         val ss = serverSocket ?: ServerSocket().apply {
             reuseAddress = true
             bind(InetSocketAddress(Proto.TABLET_PORT))
             serverSocket = this
+            registerTabletService(Proto.TABLET_PORT)
         }
         status("Waiting for the Mac to connect (port ${Proto.TABLET_PORT})…", force = true)
         return ss.accept()
+    }
+
+    private fun registerTabletService(listenPort: Int) {
+        try {
+            val m = getSystemService(Context.NSD_SERVICE) as NsdManager
+            nsdManager = m
+            val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
+            val info = NsdServiceInfo().apply {
+                serviceName = name
+                serviceType = Proto.TABLET_SERVICE_TYPE
+                port = listenPort
+            }
+            val l = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(si: NsdServiceInfo) { Log.i(TAG, "NSD registered: ${si.serviceName}") }
+                override fun onRegistrationFailed(si: NsdServiceInfo, err: Int) {}
+                override fun onServiceUnregistered(si: NsdServiceInfo) {}
+                override fun onUnregistrationFailed(si: NsdServiceInfo, err: Int) {}
+            }
+            nsdRegListener = l
+            m.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterTabletService() {
+        nsdRegListener?.let { try { nsdManager?.unregisterService(it) } catch (_: Exception) {} }
+        nsdRegListener = null
     }
 
     private fun hello(): JSONObject {
@@ -232,6 +284,30 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     override fun onMessage(type: Int, buf: ByteArray, len: Int) {
         when (type) {
+            Proto.AUTH_CHALLENGE -> {
+                val psk = PairingPrefs.load(this)?.keyBytes()
+                if (psk == null || len != 16) {
+                    status("Wi-Fi not paired — go back and scan the Mac's QR code.", force = true)
+                    conn?.close()
+                    return
+                }
+                val serverNonce = buf.copyOfRange(0, 16)
+                val clientNonce = SessionCipher.randomBytes(16)
+                val tag = SessionCipher.computeAuthTag(psk, serverNonce, clientNonce)
+                pendingCipher = SessionCipher(psk, serverNonce, clientNonce)
+                val resp = ByteArray(48)
+                System.arraycopy(clientNonce, 0, resp, 0, 16)
+                System.arraycopy(tag, 0, resp, 16, 32)
+                conn?.send(Proto.AUTH_RESPONSE, resp)
+            }
+            Proto.AUTH_OK -> {
+                val cipher = pendingCipher ?: return
+                conn?.enableEncryption(cipher)
+                authenticated = true
+                Log.i(TAG, "Wi-Fi AES-256-GCM session active")
+                status("Encrypted Wi-Fi connected — waiting for video…")
+                conn?.send(Proto.HELLO, hello().toString().toByteArray())
+            }
             Proto.CONFIGURE -> {
                 val j = JSONObject(String(buf, 0, len))
                 Log.i(TAG, "configure $j")
@@ -292,7 +368,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
 
     private fun pingLoop() {
         while (running) {
-            conn?.send(Proto.PING, Proto.u64(nowUs()))
+            if (authenticated) conn?.send(Proto.PING, Proto.u64(nowUs()))
             SystemClock.sleep(500)
         }
     }

@@ -19,12 +19,17 @@ class Connection(private val socket: Socket, private val listener: Listener) {
     private val queue = LinkedBlockingQueue<ByteArray>()
     private val closed = AtomicBoolean(false)
     private val poison = ByteArray(0)
+    @Volatile private var cipher: SessionCipher? = null
 
     init {
         socket.tcpNoDelay = true
         try { socket.receiveBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
         try { socket.sendBufferSize = 64 * 1024 } catch (_: Exception) {}
         try { socket.trafficClass = 0xB8 } catch (_: Exception) {} // DSCP EF: low-latency traffic
+    }
+
+    fun enableEncryption(c: SessionCipher) {
+        cipher = c
     }
 
     fun start() {
@@ -34,12 +39,16 @@ class Connection(private val socket: Socket, private val listener: Listener) {
 
     fun send(type: Int, payload: ByteArray = ByteArray(0)) {
         if (closed.get()) return
-        val msg = ByteArray(5 + payload.size)
+        val activeCipher = cipher
+        val body = if (activeCipher != null) {
+            try { activeCipher.encrypt(payload) } catch (e: Exception) { close(e); return }
+        } else payload
+        val msg = ByteArray(5 + body.size)
         msg[0] = type.toByte()
-        val n = payload.size
+        val n = body.size
         msg[1] = (n ushr 24).toByte(); msg[2] = (n ushr 16).toByte()
         msg[3] = (n ushr 8).toByte(); msg[4] = n.toByte()
-        System.arraycopy(payload, 0, msg, 5, n)
+        System.arraycopy(body, 0, msg, 5, n)
         queue.offer(msg)
     }
 
@@ -61,7 +70,13 @@ class Connection(private val socket: Socket, private val listener: Listener) {
                 if (len < 0 || len > 32 * 1024 * 1024) throw IllegalStateException("bad length $len")
                 if (len > buf.size) buf = ByteArray(len + (len shr 1))
                 input.readFully(buf, 0, len)
-                listener.onMessage(type, buf, len)
+                val activeCipher = cipher
+                if (activeCipher != null) {
+                    val plain = activeCipher.decrypt(buf, len)
+                    listener.onMessage(type, plain, plain.size)
+                } else {
+                    listener.onMessage(type, buf, len)
+                }
             }
         } catch (e: Throwable) {
             if (!closed.get()) Log.w(TAG, "reader: $e")

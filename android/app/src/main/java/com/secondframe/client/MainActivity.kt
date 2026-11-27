@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     private lateinit var modeGroup: RadioGroup
     private lateinit var hostField: EditText
     private lateinit var statsBox: CheckBox
+    private lateinit var pairingStatus: TextView
     private lateinit var info: TextView
     private lateinit var discovered: LinearLayout
     private var nsd: NsdManager? = null
@@ -35,8 +36,8 @@ class MainActivity : Activity() {
 
     private val modes = listOf(
         "usb" to "USB cable (adb reverse) — lowest latency",
-        "wifi" to "Wi-Fi — Mac found automatically (Bonjour) or typed IP",
-        "hotspot" to "Direct Wi-Fi — tablet hosts the link, Mac connects",
+        "wifi" to "Encrypted Wi-Fi — paired via QR code (LAN / Bonjour / IP)",
+        "hotspot" to "Listen for Mac (Wi-Fi / Direct Hotspot)",
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,8 +82,16 @@ class MainActivity : Activity() {
         }
         root.addView(statsBox)
 
+        pairingStatus = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 8, 0, 12)
+        }
+        root.addView(pairingStatus)
+
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START }
         buttons.addView(Button(this).apply { text = "Connect"; setOnClickListener { connect() } })
+        buttons.addView(Button(this).apply { text = "Scan QR to Pair"; setOnClickListener { openQrScanner() } })
+        buttons.addView(Button(this).apply { text = "Paste Pairing Code"; setOnClickListener { pastePairingCode() } })
         buttons.addView(Button(this).apply { text = "Start direct hotspot"; setOnClickListener { startHotspot() } })
         buttons.addView(Button(this).apply { text = "Stop hotspot"; setOnClickListener { Hotspot.stop(); refreshInfo() } })
         root.addView(buttons)
@@ -91,7 +100,55 @@ class MainActivity : Activity() {
         root.addView(info)
 
         setContentView(ScrollView(this).apply { addView(root) })
+        refreshPairingStatus()
         refreshInfo()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openQrScanner() {
+        startActivityForResult(Intent(this, QrScannerActivity::class.java), 1001)
+    }
+
+    private fun pastePairingCode() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        applyPairingUri(text)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1001 && resultCode == RESULT_OK) {
+            val uri = data?.getStringExtra("uri") ?: return
+            applyPairingUri(uri, autoConnect = true)
+        }
+    }
+
+    private fun applyPairingUri(text: String, autoConnect: Boolean = false) {
+        val parsed = PairingInfo.parse(text)
+        if (parsed == null) {
+            refreshInfo("Invalid pairing code. Copy or scan the QR code from SecondFrame on your Mac.")
+            return
+        }
+        PairingPrefs.save(this, parsed)
+        if (parsed.hosts.isNotEmpty()) {
+            hostField.setText(parsed.hosts.joinToString(","))
+        }
+        modeGroup.check(101)
+        refreshPairingStatus()
+        refreshInfo("Paired with ${parsed.macName} (256-bit AES-GCM).")
+        if (autoConnect) connect()
+    }
+
+    private fun refreshPairingStatus() {
+        val p = PairingPrefs.load(this)
+        if (p != null) {
+            pairingStatus.text = "Encrypted Wi-Fi Paired: ${p.macName} (256-bit AES-GCM)"
+            pairingStatus.setTextColor(Color.rgb(34, 150, 80))
+        } else {
+            pairingStatus.text = "Wi-Fi not paired yet — tap \"Scan QR to Pair\" (open QR in SecondFrame on Mac)"
+            pairingStatus.setTextColor(Color.rgb(210, 120, 20))
+        }
     }
 
     override fun onResume() {

@@ -83,6 +83,13 @@ final class VideoEncoder {
         lock.lock(); forceKeyframe = true; lock.unlock()
     }
 
+    /// Adjusts target bitrate dynamically without recreating the hardware compression session.
+    func updateBitrate(_ bitrate: Int) {
+        guard let session else { return }
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [bitrate / 8 * 2, 1] as CFArray)
+    }
+
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
         guard let session else { return }
         lock.lock()

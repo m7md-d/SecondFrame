@@ -7,6 +7,9 @@ enum MessageType: UInt8 {
     case video = 0x03            // mac -> tablet, [u8 flags][u64 ptsMicros][annex-b]
     case requestKeyframe = 0x04  // tablet -> mac, empty
     case overlayConfig = 0x05    // mac -> tablet, JSON
+    case authChallenge = 0x06    // mac -> tablet, [16B serverNonce]
+    case authResponse = 0x07     // tablet -> mac, [16B clientNonce][32B hmac]
+    case authOk = 0x08           // mac -> tablet, empty (all subsequent frames AES-256-GCM encrypted)
     case input = 0x10            // tablet -> mac, binary pointer event
     case ping = 0x20             // tablet -> mac, [u64 tabletMicros]
     case pong = 0x21             // mac -> tablet, [u64 tabletMicros][u64 macMicros]

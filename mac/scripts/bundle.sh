@@ -43,7 +43,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSLocalNetworkUsageDescription</key><string>SecondFrame streams your extended display to your tablet over the local network.</string>
-  <key>NSBonjourServices</key><array><string>_secondframe._tcp</string></array>
+  <key>NSBonjourServices</key><array><string>_secondframe._tcp</string><string>_secondframe-tab._tcp</string></array>
 </dict>
 </plist>
 PLIST

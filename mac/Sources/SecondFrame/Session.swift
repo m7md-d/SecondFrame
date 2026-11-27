@@ -116,6 +116,17 @@ final class Session {
     private var maxPending = 512 * 1024
     private var ended = false
 
+    // auth (required for non-USB wireless links)
+    private var authenticated = false
+    private var serverNonce = Data()
+
+    // adaptive bitrate (wireless only, when no manual bitrate override)
+    private var adaptiveEnabled = false
+    private var currentBitrate = 60_000_000
+    private var minBitrate = 10_000_000
+    private var maxBitrate = 90_000_000
+    private var cleanSeconds = 0
+
     // stats
     private var sentFrames = 0, droppedFrames = 0, sentBytes = 0
 
@@ -129,10 +140,43 @@ final class Session {
     func start() {
         conn.onMessage = { [weak self] t, d in self?.handle(t, d) }
         conn.onClose = { [weak self] in self?.end() }
-        conn.start()
+        if conn.isLoopback {
+            authenticated = true
+            conn.start()
+        } else {
+            authenticated = false
+            serverNonce = SessionCipher.randomBytes(16)
+            conn.start()
+            conn.send(.authChallenge, serverNonce)
+            Log.info("Wi-Fi auth challenge sent to \(conn.description)")
+        }
     }
 
     private func handle(_ type: MessageType, _ data: Data) {
+        if !authenticated {
+            guard type == .authResponse, data.count == 48 else {
+                Log.info("Rejected unauthenticated Wi-Fi message (\(type)) from \(conn.description)")
+                onStatus?("Wi-Fi pairing required — scan QR code")
+                conn.close()
+                return
+            }
+            let clientNonce = Data(data.prefix(16))
+            let receivedTag = Data(data.suffix(32))
+            let psk = PairingStore.loadOrCreateKey()
+            let expectedTag = SessionCipher.computeAuthTag(psk: psk, serverNonce: serverNonce, clientNonce: clientNonce)
+            guard receivedTag == expectedTag else {
+                Log.info("Wi-Fi authentication failed (wrong pairing key) from \(conn.description)")
+                onStatus?("Wrong Wi-Fi pairing key — rescan QR code")
+                conn.close()
+                return
+            }
+            conn.send(.authOk)
+            conn.enableEncryption(SessionCipher(psk: psk, serverNonce: serverNonce, clientNonce: clientNonce))
+            authenticated = true
+            Log.info("Wi-Fi AES-256-GCM encrypted session authenticated for \(conn.description)")
+            return
+        }
+
         switch type {
         case .hello:
             do {
@@ -170,8 +214,11 @@ final class Session {
         injector.displayBounds = display.bounds
 
         let fps = effectiveOptions.fpsOverride ?? Int(hello.refreshRate.rounded())
-        let usb = hello.transport == "usb"
+        let usb = conn.isLoopback || hello.transport == "usb"
         let bitrate = effectiveOptions.bitrateOverride ?? (usb ? effectiveOptions.bitrateUSB : effectiveOptions.bitrateWiFi)
+        adaptiveEnabled = !usb && effectiveOptions.bitrateOverride == nil
+        currentBitrate = bitrate
+        cleanSeconds = 0
         let codec: VideoEncoder.Codec = hello.codecs.contains(effectiveOptions.codec.rawValue) ? effectiveOptions.codec : .avc
         maxPending = max(512 * 1024, bitrate / 8 / 20) // ~50 ms of video in flight
 
@@ -262,6 +309,34 @@ final class Session {
                 Log.info(String(format: "stream: %d fps, %.1f Mbps, dropped %d", fps, mbps, dropped))
             }
             self.sentFrames = 0; self.droppedFrames = 0; self.sentBytes = 0
+
+            // Adaptive bitrate for wireless links
+            if self.adaptiveEnabled {
+                let congested = dropped > 0 || self.conn.pendingBytes > self.maxPending / 2
+                if congested {
+                    self.cleanSeconds = 0
+                    let next = max(self.minBitrate, Int(Double(self.currentBitrate) * 0.75))
+                    if next != self.currentBitrate {
+                        self.currentBitrate = next
+                        self.maxPending = max(384 * 1024, next / 8 / 16)
+                        self.encoder?.updateBitrate(next)
+                        Log.info("adaptive bitrate -> \(next / 1_000_000) Mbps (congestion)")
+                    }
+                } else if fps >= 15 && self.conn.pendingBytes < self.maxPending / 6 {
+                    self.cleanSeconds += 1
+                    if self.cleanSeconds >= 3 {
+                        self.cleanSeconds = 0
+                        let next = min(self.maxBitrate, Int(Double(self.currentBitrate) * 1.15))
+                        if next != self.currentBitrate {
+                            self.currentBitrate = next
+                            self.maxPending = max(384 * 1024, next / 8 / 16)
+                            self.encoder?.updateBitrate(next)
+                            Log.info("adaptive bitrate -> \(next / 1_000_000) Mbps")
+                        }
+                    }
+                }
+            }
+
             DispatchQueue.main.async {
                 self.onStats?(fps, mbps, dropped)
                 if let d = self.display { self.injector.displayBounds = d.bounds }

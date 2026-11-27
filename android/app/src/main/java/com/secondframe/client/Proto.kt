@@ -11,6 +11,9 @@ object Proto {
     const val VIDEO = 0x03
     const val REQUEST_KEYFRAME = 0x04
     const val OVERLAY_CONFIG = 0x05
+    const val AUTH_CHALLENGE = 0x06
+    const val AUTH_RESPONSE = 0x07
+    const val AUTH_OK = 0x08
     const val INPUT = 0x10
     const val PING = 0x20
     const val PONG = 0x21
@@ -19,8 +22,9 @@ object Proto {
     const val FLAG_KEYFRAME = 0x02
 
     const val MAC_PORT = 38400     // Mac listens (USB via adb reverse, Wi-Fi via Bonjour)
-    const val TABLET_PORT = 38401  // Tablet listens (tablet-hosted hotspot)
+    const val TABLET_PORT = 38401  // Tablet listens (tablet-hosted hotspot / Mac-initiated Wi-Fi)
     const val SERVICE_TYPE = "_secondframe._tcp."
+    const val TABLET_SERVICE_TYPE = "_secondframe-tab._tcp."
 
     private const val POINTER_BYTES = 2 + 5 * 4
 

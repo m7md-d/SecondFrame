@@ -47,6 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         server.onConnection = { [weak self] c in
             DispatchQueue.main.async { self?.accept(c) }
         }
+        server.onDiscoveredTablets = { [weak self] list in
+            DispatchQueue.main.async { self?.state.discoveredTablets = list }
+        }
+        refreshPairingInfo()
         do {
             try server.start(port: options.port)
         } catch {
@@ -107,6 +111,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         state.onConnectHost = { [weak self] host in
             self?.connectOut(host)
+        }
+        state.onConnectDiscovered = { [weak self] tab in
+            guard let self else { return }
+            self.state.lastActionMessage = "Connecting to \(tab.name) over Wi-Fi…"
+            self.server.connect(endpoint: tab.endpoint)
+        }
+        state.onRotatePairingKey = { [weak self] in
+            PairingStore.rotateKey()
+            self?.refreshPairingInfo()
+            self?.state.lastActionMessage = "Rotated 256-bit Wi-Fi pairing key."
+        }
+        state.onRefreshPairingInfo = { [weak self] in
+            self?.refreshPairingInfo()
         }
         state.onDisconnect = { [weak self] in
             self?.session?.conn.close()
@@ -214,6 +231,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.lastActionMessage = "Connecting to \(target):\(options.tabletPort)…"
         Log.info("Connecting to tablet at \(target):\(options.tabletPort)")
         server.connect(host: target, port: options.tabletPort)
+    }
+
+    private func refreshPairingInfo() {
+        state.localIPs = PairingStore.localIPv4Addresses()
+        state.pairingURI = PairingStore.pairingURI(port: options.port)
     }
 
     /// Scans connected USB Android devices and checks whether SecondFrame is installed on each.

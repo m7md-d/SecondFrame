@@ -108,12 +108,18 @@ final class AppState: ObservableObject {
     }
     @Published var selectedDeviceID: UUID?
 
-    // Live USB scan
+    // Live USB & Wi-Fi scan
     @Published var usbDevices: [USBDevice] = []
+    @Published var discoveredTablets: [DiscoveredTablet] = []
     @Published var isScanningUSB = false
     @Published var isInstallingAPK = false
     @Published var adbAvailable = false
     @Published var apkAvailable = false
+
+    // QR Pairing sheet
+    @Published var showPairingSheet = false
+    @Published var pairingURI = ""
+    @Published var localIPs: [String] = []
 
     // Live session state
     @Published var isConnected = false
@@ -151,6 +157,9 @@ final class AppState: ObservableObject {
     var onRefreshUSB: (() -> Void)?
     var onConnectHotspot: (() -> Void)?
     var onConnectHost: ((String) -> Void)?
+    var onConnectDiscovered: ((DiscoveredTablet) -> Void)?
+    var onRotatePairingKey: (() -> Void)?
+    var onRefreshPairingInfo: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onOpenMainWindow: (() -> Void)?
     var onChangeDragMode: ((InputInjector.OneFingerDrag) -> Void)?

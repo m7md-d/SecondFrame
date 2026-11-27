@@ -13,6 +13,9 @@ TCP, `TCP_NODELAY`. Every message:
 | `0x03` | VIDEO | Mac → tablet | `[u8 flags][u64 ptsMicros][Annex-B bitstream]` |
 | `0x04` | REQUEST_KEYFRAME | tablet → Mac | empty |
 | `0x05` | OVERLAY_CONFIG | Mac → tablet | UTF-8 JSON `{enabled, showFps, showLatency, showRtt, showBitrate, showResolution}` |
+| `0x06` | AUTH_CHALLENGE | Mac → tablet | `[16B serverNonce]` (wireless links only) |
+| `0x07` | AUTH_RESPONSE | tablet → Mac | `[16B clientNonce][32B HMAC-SHA256(psk, serverNonce \|\| clientNonce)]` |
+| `0x08` | AUTH_OK | Mac → tablet | empty — all subsequent payloads are AES-256-GCM encrypted |
 | `0x10` | INPUT | tablet → Mac | pointer event (below) |
 | `0x20` | PING | tablet → Mac | `[u64 tabletMicros]` |
 | `0x21` | PONG | Mac → tablet | `[u64 tabletMicros][u64 macHostMicros]` |

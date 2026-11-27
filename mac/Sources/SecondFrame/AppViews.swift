@@ -20,6 +20,14 @@ struct MainWindowView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    state.onRefreshPairingInfo?()
+                    state.showPairingSheet = true
+                } label: {
+                    Label("Pair Wi-Fi (QR)", systemImage: "qrcode")
+                }
+                .help("Show encrypted Wi-Fi pairing QR code")
+
+                Button {
                     state.onRefreshUSB?()
                 } label: {
                     Label("Scan USB", systemImage: "arrow.clockwise")
@@ -40,6 +48,9 @@ struct MainWindowView: View {
                 }
                 .help("Open macOS Display Settings")
             }
+        }
+        .sheet(isPresented: $state.showPairingSheet) {
+            QRPairingSheetView(state: state)
         }
         .frame(minWidth: 800, minHeight: 540)
     }
@@ -152,6 +163,28 @@ struct MainWindowView: View {
                         Spacer()
                         if state.isScanningUSB {
                             ProgressView().controlSize(.mini)
+                        }
+                    }
+                }
+
+                // Live Wi-Fi tablets discovered via Bonjour
+                if !state.discoveredTablets.isEmpty {
+                    Section("Wi-Fi Detected") {
+                        ForEach(state.discoveredTablets) { tab in
+                            HStack(spacing: 6) {
+                                Image(systemName: "wifi")
+                                    .foregroundColor(.accentColor)
+                                Text(tab.name)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Connect") {
+                                    state.onConnectDiscovered?(tab)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                            .padding(.vertical, 2)
                         }
                     }
                 }
@@ -644,6 +677,18 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                Button {
+                    closePopover()
+                    state.onOpenMainWindow?()
+                    state.onRefreshPairingInfo?()
+                    state.showPairingSheet = true
+                } label: {
+                    Image(systemName: "qrcode")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Pair Wi-Fi via QR Code")
             }
 
             // Saved devices quick list
@@ -772,5 +817,71 @@ struct MenuBarPopoverView: View {
     private var selectedOrFirstUSB: SavedDevice? {
         if let id = state.selectedDeviceID, let d = state.binding(for: id), d.connectionMode == .usb { return d }
         return state.devices.first { $0.connectionMode == .usb }
+    }
+}
+
+// MARK: - QR Pairing Sheet (256-bit AES-GCM Pre-Shared Key)
+
+private struct QRPairingSheetView: View {
+    @ObservedObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Label("Encrypted Wi-Fi Pairing", systemImage: "lock.shield.fill")
+                    .font(.title3.bold())
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Text("Scan this QR code from SecondFrame on your tablet to pair with a 256-bit AES-GCM key. Only paired tablets can connect over Wi-Fi.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+
+            if let img = PairingStore.qrImage(for: state.pairingURI, size: 220) {
+                Image(nsImage: img)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 210, height: 210)
+                    .padding(14)
+                    .background(Color.white)
+                    .cornerRadius(14)
+                    .shadow(radius: 4, y: 2)
+            }
+
+            if !state.localIPs.isEmpty {
+                Text("Mac Addresses: \(state.localIPs.joined(separator: " · "))")
+                    .font(.caption.monospaced())
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(state.pairingURI, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                } label: {
+                    Label(copied ? "Copied!" : "Copy Pairing Code", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    state.onRotatePairingKey?()
+                } label: {
+                    Label("Rotate Key", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .help("Generate a new 256-bit key and revoke previously paired Wi-Fi tablets")
+            }
+        }
+        .padding(22)
+        .frame(width: 390)
     }
 }
