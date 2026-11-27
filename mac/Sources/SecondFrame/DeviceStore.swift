@@ -155,6 +155,9 @@ final class AppState: ObservableObject {
     var onOpenMainWindow: (() -> Void)?
     var onChangeDragMode: ((InputInjector.OneFingerDrag) -> Void)?
     var onChangeOverlay: ((OverlayConfig) -> Void)?
+    var onRequestScreenRecording: (() -> Void)?
+    var onRequestAccessibility: (() -> Void)?
+    var onRestartApp: (() -> Void)?
 
     init() {
         loadDevices()

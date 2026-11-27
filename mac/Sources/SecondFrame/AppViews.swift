@@ -95,22 +95,31 @@ struct MainWindowView: View {
 
             // Permissions banner if needed
             if !state.hasScreenRecording || !state.hasAccessibility {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Label("macOS Permissions Needed", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.bold())
                         .foregroundColor(.orange)
+
                     if !state.hasScreenRecording {
-                        Text("• Screen Recording").font(.caption2)
+                        HStack {
+                            Text("Screen Recording").font(.caption2)
+                            Spacer()
+                            Button("Grant…") { state.onRequestScreenRecording?() }
+                                .controlSize(.mini)
+                        }
                     }
                     if !state.hasAccessibility {
-                        Text("• Accessibility (touch & stylus)").font(.caption2)
-                    }
-                    HStack(spacing: 8) {
-                        Button("Open Settings") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")!)
+                        HStack {
+                            Text("Accessibility (touch/stylus)").font(.caption2)
+                            Spacer()
+                            Button("Grant…") { state.onRequestAccessibility?() }
+                                .controlSize(.mini)
                         }
-                        .controlSize(.mini)
+                    }
+                    HStack(spacing: 6) {
                         Button("Recheck") { state.refreshPermissions() }
+                            .controlSize(.mini)
+                        Button("Restart App") { state.onRestartApp?() }
                             .controlSize(.mini)
                     }
                 }

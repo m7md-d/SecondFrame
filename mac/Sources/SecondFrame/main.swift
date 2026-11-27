@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ScreenCaptureKit
 import SwiftUI
 
 @MainActor
@@ -21,13 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         injector.oneFingerDrag = options.touchDrag
         state.oneFingerDrag = options.touchDrag
 
-        if !InputInjector.ensureAccessibilityPermission() {
-            Log.info("Accessibility permission not granted yet — touch/pen input will not work until it is.")
-        }
-        if !CGPreflightScreenCaptureAccess() {
-            Log.info("Requesting Screen Recording permission…")
-            CGRequestScreenCaptureAccess()
-        }
         state.refreshPermissions()
         state.adbAvailable = Self.findADB() != nil
         state.apkAvailable = Self.findAPK() != nil
@@ -44,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupMenuBar()
         setupMainWindow()
         showMainWindow()
+        promptMissingPermissionsOnLaunch()
         refreshUSBDevices()
         usbTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshUSBDevices(silent: true) }
@@ -58,6 +53,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Log.info("Cannot listen on \(options.port): \(error)")
         }
         if let host = options.connectHost { connectOut(host) }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        state.refreshPermissions()
+    }
+
+    /// Triggers macOS permission dialogs after the app window is active so TCC doesn't suppress them.
+    private func promptMissingPermissionsOnLaunch() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            if !CGPreflightScreenCaptureAccess() {
+                // Trigger ScreenCaptureKit's native permission dialog (more reliable than CGRequestScreenCaptureAccess alone).
+                Task {
+                    _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                    await MainActor.run { self.state.refreshPermissions() }
+                }
+            }
+            if !AXIsProcessTrusted() {
+                _ = InputInjector.ensureAccessibilityPermission()
+                self.state.refreshPermissions()
+            }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -102,6 +119,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         state.onChangeOverlay = { [weak self] overlay in
             self?.session?.sendOverlayConfig(overlay)
+        }
+        state.onRequestScreenRecording = { [weak self] in
+            guard let self else { return }
+            Task {
+                _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                await MainActor.run { self.state.refreshPermissions() }
+            }
+            CGRequestScreenCaptureAccess()
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        }
+        state.onRequestAccessibility = { [weak self] in
+            _ = InputInjector.ensureAccessibilityPermission()
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            self?.state.refreshPermissions()
+        }
+        state.onRestartApp = {
+            let bundleURL = Bundle.main.bundleURL
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+                DispatchQueue.main.async { NSApplication.shared.terminate(nil) }
+            }
         }
     }
 
