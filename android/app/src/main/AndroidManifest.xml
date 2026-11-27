@@ -19,7 +19,8 @@
 
     <application
         android:label="SecondFrame"
-        android:icon="@android:drawable/ic_menu_slideshow"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:hardwareAccelerated="true">
 

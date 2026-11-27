@@ -18,7 +18,7 @@ cp .build/release/SecondFrame "$APP/Contents/MacOS/SecondFrame"
 
 ICONSET=/tmp/SecondFrame.iconset
 rm -rf "$ICONSET"
-swift scripts/make_icon.swift "$ICONSET"
+swift ../scripts/generate_icons.swift --macos "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
