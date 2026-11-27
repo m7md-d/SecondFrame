@@ -166,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.onChangeDragMode = { [weak self] mode in
             self?.injector.oneFingerDrag = mode
         }
+        state.onChangeReturnCursor = { [weak self] enabled in
+            self?.injector.returnCursorAfterTouch = enabled
+        }
         state.onChangeOverlay = { [weak self] overlay in
             self?.session?.sendOverlayConfig(overlay)
         }
@@ -213,6 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let c = VideoEncoder.Codec(rawValue: saved.codec) { merged.codec = c }
             let drag = InputInjector.OneFingerDrag(rawValue: saved.touchDrag) ?? self.state.oneFingerDrag
             self.state.oneFingerDrag = drag
+            self.state.returnCursorAfterTouch = saved.returnCursorAfterTouch
+            self.injector.returnCursorAfterTouch = saved.returnCursorAfterTouch
             self.state.overlayConfig = saved.overlay
             return (saved.customName, merged, drag, saved.overlay)
         }

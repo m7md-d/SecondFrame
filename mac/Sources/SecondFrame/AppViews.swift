@@ -521,6 +521,7 @@ private struct DeviceDetailView: View {
                         Text("Mouse Drag (select & move windows)").tag("mouse")
                         Text("Scroll").tag("scroll")
                     }
+                    Toggle("Return Cursor After Touch", isOn: $draft.returnCursorAfterTouch)
                     LabeledContent("Virtual HID Digitizer") {
                         Text(state.hidActive ? "Active" : "Standard CGEvent")
                             .foregroundColor(state.hidActive ? .green : .secondary)
@@ -740,6 +741,11 @@ struct MenuBarPopoverView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 140)
             }
+
+            Toggle("Return Cursor After Touch", isOn: $state.returnCursorAfterTouch)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.caption)
 
             // Quick stats overlay toggle + metric chips
             VStack(alignment: .leading, spacing: 6) {

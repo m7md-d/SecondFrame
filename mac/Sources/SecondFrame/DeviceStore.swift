@@ -61,23 +61,25 @@ struct SavedDevice: Codable, Identifiable, Equatable {
     var bitrateMbps: Int = 0
     var codec: String = "hevc"
     var touchDrag: String = "mouse"
+    var returnCursorAfterTouch: Bool = true
     var overlay: OverlayConfig = OverlayConfig()
     var lastConnected: Date? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, deviceId, customName, hardwareName, connectionMode, hostAddress, adbSerial,
-             resolutionPreset, fpsOverride, bitrateMbps, codec, touchDrag, overlay, lastConnected
+             resolutionPreset, fpsOverride, bitrateMbps, codec, touchDrag, returnCursorAfterTouch, overlay, lastConnected
     }
 
     init(id: UUID = UUID(), deviceId: String? = nil, customName: String = "My Tablet", hardwareName: String = "",
          connectionMode: ConnectionMode = .usb, hostAddress: String = "", adbSerial: String = "",
          resolutionPreset: ResolutionPreset = .auto, fpsOverride: Int = 0, bitrateMbps: Int = 0,
-         codec: String = "hevc", touchDrag: String = "mouse", overlay: OverlayConfig = OverlayConfig(),
-         lastConnected: Date? = nil) {
+         codec: String = "hevc", touchDrag: String = "mouse", returnCursorAfterTouch: Bool = true,
+         overlay: OverlayConfig = OverlayConfig(), lastConnected: Date? = nil) {
         self.id = id; self.deviceId = deviceId; self.customName = customName; self.hardwareName = hardwareName
         self.connectionMode = connectionMode; self.hostAddress = hostAddress; self.adbSerial = adbSerial
         self.resolutionPreset = resolutionPreset; self.fpsOverride = fpsOverride; self.bitrateMbps = bitrateMbps
-        self.codec = codec; self.touchDrag = touchDrag; self.overlay = overlay; self.lastConnected = lastConnected
+        self.codec = codec; self.touchDrag = touchDrag; self.returnCursorAfterTouch = returnCursorAfterTouch
+        self.overlay = overlay; self.lastConnected = lastConnected
     }
 
     init(from decoder: Decoder) throws {
@@ -94,6 +96,7 @@ struct SavedDevice: Codable, Identifiable, Equatable {
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 0
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "hevc"
         touchDrag = try c.decodeIfPresent(String.self, forKey: .touchDrag) ?? "mouse"
+        returnCursorAfterTouch = try c.decodeIfPresent(Bool.self, forKey: .returnCursorAfterTouch) ?? true
         overlay = try c.decodeIfPresent(OverlayConfig.self, forKey: .overlay) ?? OverlayConfig()
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
     }
@@ -136,6 +139,15 @@ final class AppState: ObservableObject {
     @Published var oneFingerDrag: InputInjector.OneFingerDrag = .mouse {
         didSet { onChangeDragMode?(oneFingerDrag) }
     }
+    @Published var returnCursorAfterTouch = true {
+        didSet {
+            onChangeReturnCursor?(returnCursorAfterTouch)
+            if let activeId = activeDeviceId, let idx = devices.firstIndex(where: { $0.deviceId == activeId }),
+               devices[idx].returnCursorAfterTouch != returnCursorAfterTouch {
+                devices[idx].returnCursorAfterTouch = returnCursorAfterTouch
+            }
+        }
+    }
     @Published var overlayConfig = OverlayConfig() {
         didSet {
             onChangeOverlay?(overlayConfig)
@@ -163,6 +175,7 @@ final class AppState: ObservableObject {
     var onDisconnect: (() -> Void)?
     var onOpenMainWindow: (() -> Void)?
     var onChangeDragMode: ((InputInjector.OneFingerDrag) -> Void)?
+    var onChangeReturnCursor: ((Bool) -> Void)?
     var onChangeOverlay: ((OverlayConfig) -> Void)?
     var onRequestScreenRecording: (() -> Void)?
     var onRequestAccessibility: (() -> Void)?
@@ -225,6 +238,7 @@ final class AppState: ObservableObject {
         devices[idx] = device
         if isConnected, let activeId = activeDeviceId, device.deviceId == activeId {
             oneFingerDrag = InputInjector.OneFingerDrag(rawValue: device.touchDrag) ?? .mouse
+            if returnCursorAfterTouch != device.returnCursorAfterTouch { returnCursorAfterTouch = device.returnCursorAfterTouch }
             if overlayConfig != device.overlay { overlayConfig = device.overlay }
         }
     }

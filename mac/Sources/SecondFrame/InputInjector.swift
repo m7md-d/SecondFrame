@@ -12,6 +12,8 @@ final class InputInjector {
     enum OneFingerDrag: String { case mouse, scroll }
 
     var oneFingerDrag: OneFingerDrag = .mouse
+    /// When true, finger touches restore the macOS cursor to its previous position on another display.
+    var returnCursorAfterTouch: Bool = true
     /// Global bounds (points) of the virtual display; updated by the session.
     var displayBounds: CGRect = .zero
     /// Optional: forward raw contacts to an alternative backend (virtual HID digitizer).
@@ -181,6 +183,7 @@ final class InputInjector {
     private var threeStartCentroid = CGPoint.zero
     private var threeTriggered = false
     private var velocitySamples: [(t: TimeInterval, d: CGPoint)] = []
+    private var savedCursor: CGPoint?
 
     private let slop: CGFloat = 6           // points
     private let longPress: TimeInterval = 0.55
@@ -205,17 +208,21 @@ final class InputInjector {
         switch ev.action {
         case AMotion.actionDown:
             stopMomentum()
+            if returnCursorAfterTouch && savedCursor == nil, let cur = CGEvent(source: nil)?.location, !displayBounds.contains(cur) {
+                savedCursor = cur
+            }
             contacts = [ap.id: loc]
             start = loc
             startTime = Date()
             state = .pending
-            mouse(.mouseMoved, loc)
+            if savedCursor == nil { mouse(.mouseMoved, loc) }
             generation += 1
             let g = generation
             q.asyncAfter(deadline: .now() + longPress) { [weak self] in
                 guard let self, self.generation == g, self.state == .pending else { return }
                 self.state = .longPressed
                 self.click(.right, at: self.start, count: 1)
+                self.restoreCursorIfNeeded()
             }
 
         case AMotion.actionPointerDown:
@@ -275,6 +282,7 @@ final class InputInjector {
 
         case AMotion.actionUp, AMotion.actionCancel:
             let cancel = ev.action == AMotion.actionCancel
+            var keepForMomentum = false
             switch state {
             case .pending where !cancel:
                 let n = clickCount(at: start)
@@ -282,14 +290,15 @@ final class InputInjector {
             case .dragging:
                 mouse(.leftMouseUp, loc, clickState: lastClickCount)
             case .scrolling1:
-                endScroll(at: loc)
+                keepForMomentum = endScroll(at: loc)
             case .twoFinger:
-                endTwoFinger(allowTap: !cancel)
+                keepForMomentum = endTwoFinger(allowTap: !cancel)
             default: break
             }
             state = .idle
             contacts = [:]
             generation += 1
+            if !keepForMomentum { restoreCursorIfNeeded() }
 
         default: break
         }
@@ -316,17 +325,20 @@ final class InputInjector {
         }
     }
 
-    private func endTwoFinger(allowTap: Bool) {
+    @discardableResult
+    private func endTwoFinger(allowTap: Bool) -> Bool {
         let c = lastCentroid
+        var momentumStarted = false
         switch twoMode {
         case .undecided:
             if allowTap && Date().timeIntervalSince(twoStartTime) < 0.35 { click(.right, at: twoStartCentroid, count: 1) }
         case .scroll:
-            endScroll(at: c)
+            momentumStarted = endScroll(at: c)
         case .pinch:
             gesture(phase: 4, magnification: 0, at: c)
         }
         twoMode = .undecided
+        return momentumStarted
     }
 
     /// 3-finger swipes: Left/Right = Switch macOS Spaces, Up = Mission Control, Down = App Exposé.
@@ -383,13 +395,14 @@ final class InputInjector {
         scroll(phase: 2, delta: d, at: c)
     }
 
-    private func endScroll(at c: CGPoint) {
+    @discardableResult
+    private func endScroll(at c: CGPoint) -> Bool {
         scroll(phase: 4, delta: .zero, at: c)
-        guard let first = velocitySamples.first else { return }
+        guard let first = velocitySamples.first else { return false }
         let span = max(Date().timeIntervalSinceReferenceDate - first.t, 1.0 / 120)
         let sum = velocitySamples.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.d.x, y: $0.y + $1.d.y) }
         var v = CGPoint(x: sum.x / span, y: sum.y / span) // points / s
-        guard hypot(v.x, v.y) > 150 else { return }
+        guard hypot(v.x, v.y) > 150 else { return false }
 
         let t = DispatchSource.makeTimerSource(queue: q)
         var first_ = true
@@ -397,12 +410,28 @@ final class InputInjector {
         t.setEventHandler { [weak self] in
             guard let self else { return }
             v = CGPoint(x: v.x * 0.955, y: v.y * 0.955)
-            if hypot(v.x, v.y) < 20 { self.scroll(phase: 0, momentum: 3, delta: .zero, at: c); self.stopMomentum(); return }
+            if hypot(v.x, v.y) < 20 {
+                self.scroll(phase: 0, momentum: 3, delta: .zero, at: c)
+                self.stopMomentum()
+                self.restoreCursorIfNeeded()
+                return
+            }
             self.scroll(phase: 0, momentum: first_ ? 1 : 2, delta: CGPoint(x: v.x / 120, y: v.y / 120), at: c)
             first_ = false
         }
         momentumTimer = t
         t.resume()
+        return true
+    }
+
+    private func restoreCursorIfNeeded() {
+        guard returnCursorAfterTouch, let saved = savedCursor else { savedCursor = nil; return }
+        savedCursor = nil
+        // Slight delay so the target window finishes processing the click before the cursor warps back.
+        q.asyncAfter(deadline: .now() + 0.015) {
+            CGWarpMouseCursorPosition(saved)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
 
     private func stopMomentum() {
