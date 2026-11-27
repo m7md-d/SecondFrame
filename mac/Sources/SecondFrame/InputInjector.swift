@@ -219,7 +219,9 @@ final class InputInjector {
             }
 
         case AMotion.actionPointerDown:
-            if state == .pending && contacts.count == 2 {
+            if contacts.count == 2 && (state == .pending || state == .dragging || state == .scrolling1) {
+                if state == .dragging { mouse(.leftMouseUp, loc, clickState: lastClickCount) }
+                else if state == .scrolling1 { scroll(phase: 4, delta: .zero, at: loc) }
                 state = .twoFinger
                 twoMode = .undecided
                 twoStartCentroid = centroid(); lastCentroid = twoStartCentroid
@@ -227,8 +229,10 @@ final class InputInjector {
                 twoStartTime = Date()
                 velocitySamples = []
                 mouse(.mouseMoved, twoStartCentroid)
-            } else if (state == .twoFinger || state == .pending) && contacts.count == 3 {
-                if state == .twoFinger { endTwoFinger(allowTap: false) }
+            } else if contacts.count == 3 && state != .ignoring {
+                if state == .dragging { mouse(.leftMouseUp, loc, clickState: lastClickCount) }
+                else if state == .scrolling1 { scroll(phase: 4, delta: .zero, at: loc) }
+                else if state == .twoFinger { endTwoFinger(allowTap: false) }
                 state = .threeFinger
                 threeStartCentroid = centroid(limit: 3)
                 threeTriggered = false
@@ -331,26 +335,38 @@ final class InputInjector {
         let c = centroid(limit: 3)
         let dx = c.x - threeStartCentroid.x
         let dy = c.y - threeStartCentroid.y
-        let threshold: CGFloat = 55
+        let threshold: CGFloat = 40
         if abs(dx) > threshold || abs(dy) > threshold {
             threeTriggered = true
             if abs(dx) > abs(dy) {
                 // Natural swipe direction: swipe left -> next space right (Ctrl+Right)
-                sendKey(dx < 0 ? 124 : 123, flags: .maskControl)
+                Log.info("3-finger swipe: \(dx < 0 ? "left (next space)" : "right (prev space)")")
+                sendCtrlArrow(dx < 0 ? 124 : 123)
             } else {
                 // Swipe up -> Mission Control (Ctrl+Up), swipe down -> App Exposé (Ctrl+Down)
-                sendKey(dy < 0 ? 126 : 125, flags: .maskControl)
+                Log.info("3-finger swipe: \(dy < 0 ? "up (Mission Control)" : "down (App Exposé)")")
+                sendCtrlArrow(dy < 0 ? 126 : 125)
             }
         }
     }
 
-    private func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
-        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else { return }
-        down.flags = flags
-        up.flags = flags
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+    /// Posts Control + Arrow with `.maskSecondaryFn` and explicit modifier transitions so macOS
+    /// symbolic hotkeys (Mission Control & Spaces) recognize the shortcut reliably.
+    private func sendCtrlArrow(_ arrowKeyCode: CGKeyCode) {
+        let ctrlKey: CGKeyCode = 59
+        let flags: CGEventFlags = [.maskControl, .maskSecondaryFn]
+        guard let ctrlDown = CGEvent(keyboardEventSource: src, virtualKey: ctrlKey, keyDown: true),
+              let arrowDown = CGEvent(keyboardEventSource: src, virtualKey: arrowKeyCode, keyDown: true),
+              let arrowUp = CGEvent(keyboardEventSource: src, virtualKey: arrowKeyCode, keyDown: false),
+              let ctrlUp = CGEvent(keyboardEventSource: src, virtualKey: ctrlKey, keyDown: false) else { return }
+        ctrlDown.flags = .maskControl
+        arrowDown.flags = flags
+        arrowUp.flags = flags
+        ctrlUp.flags = []
+        ctrlDown.post(tap: .cghidEventTap)
+        arrowDown.post(tap: .cghidEventTap)
+        arrowUp.post(tap: .cghidEventTap)
+        ctrlUp.post(tap: .cghidEventTap)
     }
 
     // MARK: - Scrolling with momentum
