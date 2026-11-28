@@ -40,7 +40,7 @@ final class VirtualDigitizer {
             "DisplayIntegrated": kCFBooleanTrue,
         ]
         if let uuid = displayUUID, !uuid.isEmpty {
-            extra["DisplayUUID"] = uuid as NSString
+            extra["displayUUID"] = uuid as NSString
         }
 
         let touchProps = HIDVirtualDevice.Properties(

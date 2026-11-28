@@ -240,6 +240,7 @@ final class Session {
         cap.onFrame = { [weak self] pb, pts in self?.frame(pb, pts) }
         cap.onStop = { [weak self] _ in self?.conn.close() }
         capturer = cap
+        injector.onPenCursorVisibility = { [weak cap] show in cap?.setShowsCursor(show) }
         let displayID = display.displayID
         let transportLabel = usb ? "USB" : "Wi-Fi"
         let resLabel = "\(hello.width)×\(hello.height) @\(fps)Hz"
@@ -353,6 +354,7 @@ final class Session {
             guard !self.ended else { return }
             self.ended = true
             self.refineTimer?.cancel(); self.statsTimer?.cancel()
+            self.injector.onPenCursorVisibility = nil
             self.capturer?.stop(); self.capturer = nil
             self.encoder?.invalidate(); self.encoder = nil
             self.lastFrame = nil

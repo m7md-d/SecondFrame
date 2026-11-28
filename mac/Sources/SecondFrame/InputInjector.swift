@@ -18,8 +18,12 @@ final class InputInjector {
     }
 
     var oneFingerDrag: OneFingerDrag = .mouse
-    /// Controls whether finger touches restore the macOS cursor to its pre-touch location.
+    /// Controls whether finger and pen touches restore the macOS cursor to its pre-touch location.
     var cursorReturnMode: CursorReturnMode = .otherDisplays
+    /// Hides the captured macOS mouse cursor on the tablet while the stylus is active (Android draws a dot pointer).
+    var hideCursorForPen: Bool = true
+    /// Called when the pen enters/exits proximity so ScreenCapturer can hide/show the macOS cursor.
+    var onPenCursorVisibility: ((Bool) -> Void)?
     /// Global bounds (points) of the virtual display; updated by the session.
     var displayBounds: CGRect = .zero
     /// Optional: forward raw contacts to an alternative backend (virtual HID digitizer).
@@ -69,7 +73,32 @@ final class InputInjector {
     private var penEraser = false
     private var penButton: CGMouseButton? = nil
     private var lastPenActivity = Date.distantPast
+    private var penSavedCursor: CGPoint?
+    private var penReturnWork: DispatchWorkItem?
     private let deviceID: Int64 = 0x5346
+
+    private func saveCursorForPenIfNeeded() {
+        guard cursorReturnMode != .off, penSavedCursor == nil,
+              let cur = CGEvent(source: nil)?.location else { return }
+        if cursorReturnMode == .always || !displayBounds.contains(cur) {
+            penSavedCursor = cur
+        }
+    }
+
+    private func restorePenCursorAndShow() {
+        penReturnWork?.cancel()
+        penReturnWork = nil
+        if let saved = penSavedCursor, cursorReturnMode != .off {
+            penSavedCursor = nil
+            q.asyncAfter(deadline: .now() + 0.015) {
+                CGWarpMouseCursorPosition(saved)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
+        } else {
+            penSavedCursor = nil
+        }
+        if hideCursorForPen { onPenCursorVisibility?(true) }
+    }
 
     private func pen(_ ev: InputEvent, _ p: InputPointer) {
         let loc = point(p)
@@ -81,6 +110,10 @@ final class InputInjector {
         let tiltY = -sin(p.tilt) * cos(p.orientation)
 
         func ensureProximity() {
+            penReturnWork?.cancel()
+            penReturnWork = nil
+            saveCursorForPenIfNeeded()
+            if hideCursorForPen { onPenCursorVisibility?(false) }
             if !penInProximity || penEraser != eraser {
                 if penInProximity { proximity(false, eraser: penEraser) }
                 proximity(true, eraser: eraser)
@@ -95,6 +128,7 @@ final class InputInjector {
             tabletMouse(.mouseMoved, loc, button: .left, pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0)
         case AMotion.actionHoverExit:
             if penInProximity { proximity(false, eraser: penEraser); penInProximity = false }
+            restorePenCursorAndShow()
         case AMotion.actionDown:
             ensureProximity()
             let button: CGMouseButton = barrel ? .right : .left
@@ -112,6 +146,15 @@ final class InputInjector {
             penButton = nil
             tabletMouse(b == .left ? .leftMouseUp : .rightMouseUp, loc, button: b,
                         pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0, clickState: lastClickCount)
+            // If no hover event follows (quick tap & pull away), restore cursor & exit proximity shortly.
+            penReturnWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.penButton == nil else { return }
+                if self.penInProximity { self.proximity(false, eraser: self.penEraser); self.penInProximity = false }
+                self.restorePenCursorAndShow()
+            }
+            penReturnWork = work
+            q.asyncAfter(deadline: .now() + 0.16, execute: work)
         default: break
         }
     }

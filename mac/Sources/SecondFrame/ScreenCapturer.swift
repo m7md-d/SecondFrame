@@ -9,6 +9,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onStop: ((Error?) -> Void)?
 
     private var stream: SCStream?
+    private var streamConfig: SCStreamConfiguration?
+    private var showsCursor = true
     private let queue = DispatchQueue(label: "sf.capture", qos: .userInteractive)
 
     func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) async throws {
@@ -40,13 +42,25 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
+        streamConfig = cfg
+        showsCursor = true
         stream = s
         Log.info("Capture started: display \(displayID) -> \(width)x\(height) @\(fps)fps")
+    }
+
+    func setShowsCursor(_ show: Bool) {
+        queue.async {
+            guard self.showsCursor != show, let s = self.stream, let cfg = self.streamConfig else { return }
+            self.showsCursor = show
+            cfg.showsCursor = show
+            Task { try? await s.updateConfiguration(cfg) }
+        }
     }
 
     func stop() {
         guard let s = stream else { return }
         stream = nil
+        streamConfig = nil
         s.stopCapture { _ in }
     }
 
