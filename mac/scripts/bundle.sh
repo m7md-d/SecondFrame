@@ -62,8 +62,8 @@ if [[ "${HID:-0}" == "1" ]]; then
   cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
 
   # Merge application-identifier & team-identifier from the provisioning profile so AMFI validates the HID entitlement.
-  PROF_PLIST=$(mktemp /tmp/sf-prof.XXXXXX.plist)
-  ENT_PLIST=$(mktemp /tmp/sf-ent.XXXXXX.plist)
+  PROF_PLIST=$(mktemp /tmp/sf-prof.XXXXXX)
+  ENT_PLIST=$(mktemp /tmp/sf-ent.XXXXXX)
   trap 'rm -f "$PROF_PLIST" "$ENT_PLIST"' EXIT
   security cms -D -i "$PROFILE" > "$PROF_PLIST" 2>/dev/null
   cp SecondFrame-HID.entitlements "$ENT_PLIST"
