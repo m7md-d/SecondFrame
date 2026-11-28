@@ -5,9 +5,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.nsd.NsdManager
@@ -53,7 +51,6 @@ import kotlin.math.min
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
     private lateinit var surfaceView: SurfaceView
-    private lateinit var stylusDot: StylusDotView
     private lateinit var overlay: TextView
     private lateinit var waitingCard: LinearLayout
     private lateinit var waitingTitle: TextView
@@ -233,11 +230,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
             }, LinearLayout.LayoutParams(-2, dp(34)))
         }
 
-        stylusDot = StylusDotView(this)
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.parseColor("#0A0F1E"))
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
-        root.addView(stylusDot, FrameLayout.LayoutParams(-1, -1))
         root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
             topMargin = dp(12); leftMargin = dp(12)
         })
@@ -587,23 +582,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
             val t = ev.getToolType(it)
             t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
         }
-        if (isPen) {
-            lastPenTime = SystemClock.uptimeMillis()
-            val idx = ev.actionIndex.coerceIn(0, ev.pointerCount - 1)
-            val isEraser = ev.getToolType(idx) == MotionEvent.TOOL_TYPE_ERASER
-            when (action) {
-                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
-                    stylusDot.show(ev.getX(idx), ev.getY(idx), touching = false, eraser = isEraser)
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
-                    stylusDot.show(ev.getX(idx), ev.getY(idx), touching = true, eraser = isEraser)
-                MotionEvent.ACTION_UP ->
-                    stylusDot.show(ev.getX(idx), ev.getY(idx), touching = false, eraser = isEraser, autoHideMs = 220L)
-                MotionEvent.ACTION_HOVER_EXIT, MotionEvent.ACTION_CANCEL ->
-                    stylusDot.hide()
-            }
-        } else if (action == MotionEvent.ACTION_DOWN) {
-            stylusDot.hide()
-        }
+        if (isPen) lastPenTime = SystemClock.uptimeMillis()
         val w = v.width.toFloat()
         val h = v.height.toFloat()
         // Send intermediate (batched) samples too: smoother pen strokes at the 240 Hz+ digitizer rate.
@@ -668,69 +647,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, Connection.Listener {
                 }
             }
             if (running) overlay.postDelayed(this, 1000)
-        }
-    }
-
-    /** Zero-latency 120Hz dot pointer drawn directly under the stylus tip instead of the macOS arrow cursor. */
-    private inner class StylusDotView(ctx: Context) : View(ctx) {
-        private var dotX = -1f
-        private var dotY = -1f
-        private var active = false
-        private var touching = false
-        private var eraser = false
-        private val hideRunnable = Runnable { hide() }
-
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val outerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x88000000.toInt()
-            strokeWidth = dp(1.5f)
-        }
-        private val innerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0xEEFFFFFF.toInt()
-            strokeWidth = dp(1.5f)
-        }
-
-        private fun dp(v: Float): Float = v * resources.displayMetrics.density
-
-        init {
-            isClickable = false
-            isFocusable = false
-        }
-
-        fun show(x: Float, y: Float, touching: Boolean, eraser: Boolean, autoHideMs: Long = 0L) {
-            removeCallbacks(hideRunnable)
-            dotX = x
-            dotY = y
-            this.touching = touching
-            this.eraser = eraser
-            active = true
-            invalidate()
-            if (autoHideMs > 0L) postDelayed(hideRunnable, autoHideMs)
-        }
-
-        fun hide() {
-            removeCallbacks(hideRunnable)
-            if (!active) return
-            active = false
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            if (!active) return
-            if (touching) {
-                val r = dp(3.5f)
-                fillPaint.color = if (eraser) 0xDDF472B6.toInt() else 0xEEFFFFFF.toInt()
-                canvas.drawCircle(dotX, dotY, r, fillPaint)
-                canvas.drawCircle(dotX, dotY, r, outerStrokePaint)
-            } else {
-                val r = dp(5.5f)
-                fillPaint.color = if (eraser) 0x44F472B6 else 0x44FFFFFF
-                canvas.drawCircle(dotX, dotY, r, fillPaint)
-                canvas.drawCircle(dotX, dotY, r + dp(0.8f), outerStrokePaint)
-                canvas.drawCircle(dotX, dotY, r, innerStrokePaint)
-            }
         }
     }
 

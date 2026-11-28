@@ -73,31 +73,56 @@ final class InputInjector {
     private var penEraser = false
     private var penButton: CGMouseButton? = nil
     private var lastPenActivity = Date.distantPast
-    private var penSavedCursor: CGPoint?
-    private var penReturnWork: DispatchWorkItem?
+    private var penExitWork: DispatchWorkItem?
     private let deviceID: Int64 = 0x5346
 
-    private func saveCursorForPenIfNeeded() {
-        guard cursorReturnMode != .off, penSavedCursor == nil,
+    // Unified cursor-return state shared by both finger touches and pen input.
+    private var savedCursor: CGPoint?
+    private var cursorRestoreWork: DispatchWorkItem?
+
+    private func captureCursorIfNeeded() {
+        cursorRestoreWork?.cancel()
+        cursorRestoreWork = nil
+        guard cursorReturnMode != .off, savedCursor == nil,
               let cur = CGEvent(source: nil)?.location else { return }
         if cursorReturnMode == .always || !displayBounds.contains(cur) {
-            penSavedCursor = cur
+            savedCursor = cur
         }
     }
 
-    private func restorePenCursorAndShow() {
-        penReturnWork?.cancel()
-        penReturnWork = nil
-        if let saved = penSavedCursor, cursorReturnMode != .off {
-            penSavedCursor = nil
-            q.asyncAfter(deadline: .now() + 0.015) {
-                CGWarpMouseCursorPosition(saved)
-                CGAssociateMouseAndMouseCursorPosition(1)
+    private func scheduleCursorRestore(delay: TimeInterval = 0.015) {
+        cursorRestoreWork?.cancel()
+        cursorRestoreWork = nil
+        guard cursorReturnMode != .off, savedCursor != nil else {
+            savedCursor = nil
+            return
+        }
+        // Keep `savedCursor` intact until the warp actually executes so rapid follow-up
+        // taps/touches cancel this work item and preserve the original cursor position.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cursorRestoreWork = nil
+            guard self.cursorReturnMode != .off, let saved = self.savedCursor else {
+                self.savedCursor = nil
+                return
             }
-        } else {
-            penSavedCursor = nil
+            self.savedCursor = nil
+            CGWarpMouseCursorPosition(saved)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+        cursorRestoreWork = work
+        q.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func exitPenProximityAndRestore() {
+        penExitWork?.cancel()
+        penExitWork = nil
+        if penInProximity {
+            proximity(false, eraser: penEraser)
+            penInProximity = false
         }
         if hideCursorForPen { onPenCursorVisibility?(true) }
+        scheduleCursorRestore()
     }
 
     private func pen(_ ev: InputEvent, _ p: InputPointer) {
@@ -110,9 +135,9 @@ final class InputInjector {
         let tiltY = -sin(p.tilt) * cos(p.orientation)
 
         func ensureProximity() {
-            penReturnWork?.cancel()
-            penReturnWork = nil
-            saveCursorForPenIfNeeded()
+            penExitWork?.cancel()
+            penExitWork = nil
+            captureCursorIfNeeded()
             if hideCursorForPen { onPenCursorVisibility?(false) }
             if !penInProximity || penEraser != eraser {
                 if penInProximity { proximity(false, eraser: penEraser) }
@@ -127,8 +152,7 @@ final class InputInjector {
             ensureProximity()
             tabletMouse(.mouseMoved, loc, button: .left, pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0)
         case AMotion.actionHoverExit:
-            if penInProximity { proximity(false, eraser: penEraser); penInProximity = false }
-            restorePenCursorAndShow()
+            exitPenProximityAndRestore()
         case AMotion.actionDown:
             ensureProximity()
             let button: CGMouseButton = barrel ? .right : .left
@@ -146,15 +170,14 @@ final class InputInjector {
             penButton = nil
             tabletMouse(b == .left ? .leftMouseUp : .rightMouseUp, loc, button: b,
                         pressure: 0, tiltX: tiltX, tiltY: tiltY, buttons: 0, clickState: lastClickCount)
-            // If no hover event follows (quick tap & pull away), restore cursor & exit proximity shortly.
-            penReturnWork?.cancel()
+            // If no hover event follows (quick tap & pull away), exit proximity & restore cursor shortly.
+            penExitWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.penButton == nil else { return }
-                if self.penInProximity { self.proximity(false, eraser: self.penEraser); self.penInProximity = false }
-                self.restorePenCursorAndShow()
+                self.exitPenProximityAndRestore()
             }
-            penReturnWork = work
-            q.asyncAfter(deadline: .now() + 0.16, execute: work)
+            penExitWork = work
+            q.asyncAfter(deadline: .now() + 0.14, execute: work)
         default: break
         }
     }
@@ -232,7 +255,6 @@ final class InputInjector {
     private var threeStartCentroid = CGPoint.zero
     private var threeTriggered = false
     private var velocitySamples: [(t: TimeInterval, d: CGPoint)] = []
-    private var savedCursor: CGPoint?
 
     private let slop: CGFloat = 6           // points
     private let longPress: TimeInterval = 0.55
@@ -257,11 +279,7 @@ final class InputInjector {
         switch ev.action {
         case AMotion.actionDown:
             stopMomentum()
-            if cursorReturnMode != .off && savedCursor == nil, let cur = CGEvent(source: nil)?.location {
-                if cursorReturnMode == .always || !displayBounds.contains(cur) {
-                    savedCursor = cur
-                }
-            }
+            captureCursorIfNeeded()
             contacts = [ap.id: loc]
             start = loc
             startTime = Date()
@@ -273,7 +291,7 @@ final class InputInjector {
                 guard let self, self.generation == g, self.state == .pending else { return }
                 self.state = .longPressed
                 self.click(.right, at: self.start, count: 1)
-                self.restoreCursorIfNeeded()
+                self.scheduleCursorRestore()
             }
 
         case AMotion.actionPointerDown:
@@ -333,7 +351,6 @@ final class InputInjector {
 
         case AMotion.actionUp, AMotion.actionCancel:
             let cancel = ev.action == AMotion.actionCancel
-            var keepForMomentum = false
             switch state {
             case .pending where !cancel:
                 let n = clickCount(at: start)
@@ -341,15 +358,15 @@ final class InputInjector {
             case .dragging:
                 mouse(.leftMouseUp, loc, clickState: lastClickCount)
             case .scrolling1:
-                keepForMomentum = endScroll(at: loc)
+                _ = endScroll(at: loc)
             case .twoFinger:
-                keepForMomentum = endTwoFinger(allowTap: !cancel)
+                _ = endTwoFinger(allowTap: !cancel)
             default: break
             }
             state = .idle
             contacts = [:]
             generation += 1
-            if !keepForMomentum { restoreCursorIfNeeded() }
+            if momentumTimer == nil { scheduleCursorRestore() }
 
         default: break
         }
@@ -464,7 +481,7 @@ final class InputInjector {
             if hypot(v.x, v.y) < 20 {
                 self.scroll(phase: 0, momentum: 3, delta: .zero, at: c)
                 self.stopMomentum()
-                self.restoreCursorIfNeeded()
+                self.scheduleCursorRestore()
                 return
             }
             self.scroll(phase: 0, momentum: first_ ? 1 : 2, delta: CGPoint(x: v.x / 120, y: v.y / 120), at: c)
@@ -473,16 +490,6 @@ final class InputInjector {
         momentumTimer = t
         t.resume()
         return true
-    }
-
-    private func restoreCursorIfNeeded() {
-        guard cursorReturnMode != .off, let saved = savedCursor else { savedCursor = nil; return }
-        savedCursor = nil
-        // Slight delay so the target window finishes processing the click before the cursor warps back.
-        q.asyncAfter(deadline: .now() + 0.015) {
-            CGWarpMouseCursorPosition(saved)
-            CGAssociateMouseAndMouseCursorPosition(1)
-        }
     }
 
     private func stopMomentum() {
