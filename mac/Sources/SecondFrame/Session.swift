@@ -94,6 +94,7 @@ final class Session {
     var onEnd: (() -> Void)?
     var onStatus: ((String) -> Void)?
     var onPermissionNeeded: (() -> Void)?
+    var onDisplayReady: ((_ displayUUID: String?) -> Void)?
     var onConnected: ((_ displayName: String, _ deviceId: String?, _ transport: String, _ resolution: String) -> Void)?
     var onStats: ((_ fps: Int, _ mbps: Double, _ dropped: Int) -> Void)?
     var resolveDevice: ((Hello) -> (displayName: String, options: Options, drag: InputInjector.OneFingerDrag, overlay: OverlayConfig))?
@@ -212,6 +213,7 @@ final class Session {
 
         // Bounds become valid shortly after creation; refresh them periodically.
         injector.displayBounds = display.bounds
+        onDisplayReady?(display.displayUUID)
 
         let fps = effectiveOptions.fpsOverride ?? Int(hello.refreshRate.rounded())
         let usb = conn.isLoopback || hello.transport == "usb"

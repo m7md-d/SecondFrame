@@ -20,12 +20,14 @@ final class VirtualDigitizer {
     private var penDevice: HIDVirtualDevice?
     private let continuation: AsyncStream<(Bool, Data)>.Continuation
     var mappingMode: HIDMappingMode
+    let displayUUID: String?
     private(set) var isActive = false
 
     static let maxContacts = 10
 
-    init?(mappingMode: HIDMappingMode = .display) {
+    init?(mappingMode: HIDMappingMode = .display, displayUUID: String? = nil) {
         guard #available(macOS 15, *) else { return nil }
+        self.displayUUID = displayUUID
         if ProcessInfo.processInfo.environment["SF_HID_MAP"] == "desktop" {
             self.mappingMode = .desktop
         } else {
@@ -34,12 +36,21 @@ final class VirtualDigitizer {
         let (stream, cont) = AsyncStream<(Bool, Data)>.makeStream(bufferingPolicy: .bufferingNewest(256))
         continuation = cont
 
+        var extra: [String: AnyObject] = [
+            "DisplayIntegrated": kCFBooleanTrue,
+        ]
+        if let uuid = displayUUID, !uuid.isEmpty {
+            extra["DisplayUUID"] = uuid as NSString
+        }
+
         let touchProps = HIDVirtualDevice.Properties(
             descriptor: Data(Self.touchDescriptor), vendorID: 0x5346, productID: 0x0001, transport: .usb,
-            product: "SecondFrame Touch Screen", manufacturer: "SecondFrame", serialNumber: "SF-TOUCH-1")
+            product: "SecondFrame Touch Screen", manufacturer: "SecondFrame", serialNumber: "SF-TOUCH-1",
+            extraProperties: extra)
         let penProps = HIDVirtualDevice.Properties(
             descriptor: Data(Self.penDescriptor), vendorID: 0x5346, productID: 0x0002, transport: .usb,
-            product: "SecondFrame Pen", manufacturer: "SecondFrame", serialNumber: "SF-PEN-1")
+            product: "SecondFrame Pen", manufacturer: "SecondFrame", serialNumber: "SF-PEN-1",
+            extraProperties: extra)
 
         guard let touch = HIDVirtualDevice(properties: touchProps),
               let pen = HIDVirtualDevice(properties: penProps) else {
@@ -53,7 +64,7 @@ final class VirtualDigitizer {
         Task {
             await touch.activate(delegate: Delegate())
             await pen.activate(delegate: Delegate())
-            Log.info("HID digitizer: virtual touch screen + pen active")
+            Log.info("HID digitizer: virtual touch screen + pen active (displayUUID=\(displayUUID ?? "none"))")
             for await (isPen, report) in stream {
                 do {
                     try await (isPen ? pen : touch).dispatchInputReport(data: report, timestamp: SuspendingClock().now)
@@ -102,7 +113,10 @@ final class VirtualDigitizer {
             if i < fingers.count {
                 let p = fingers[fingers.startIndex + i]
                 let (x, y) = map(p, b)
-                d.append(p.id == lifted ? 0 : 1)
+                let down = p.id != lifted
+                // Bit 0: Tip Switch, Bit 1: In Range, Bit 2: Confidence
+                let flags: UInt8 = down ? 0x07 : 0x06
+                d.append(flags)
                 d.append(UInt8(p.id & 0x7F))
                 d.append(contentsOf: [UInt8(x & 0xFF), UInt8(x >> 8), UInt8(y & 0xFF), UInt8(y >> 8)])
             } else {
@@ -126,7 +140,9 @@ final class VirtualDigitizer {
         if eraser && tip { flags |= 0x04 }
         if !gone { flags |= 0x08 } // in range
         let (x, y) = map(p, b)
-        let pressure = UInt16(max(0, min(1, p.pressure)) * 4095)
+        // Responsive pressure curve with a light-touch floor so gentle taps register immediately as clicks.
+        let pNorm = pow(max(0.0, min(1.0, Double(p.pressure))), 0.6)
+        let pressure: UInt16 = tip ? max(700, UInt16(pNorm * 4095.0)) : 0
         let deg = 180 / Double.pi
         let tx = Int8(clamping: Int((asin(sin(p.tilt) * sin(p.orientation))) * deg))
         let ty = Int8(clamping: Int((asin(-sin(p.tilt) * cos(p.orientation))) * deg))
@@ -140,16 +156,22 @@ final class VirtualDigitizer {
         var d: [UInt8] = [0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x01]   // Digitizer / Touch Screen, report 1
         for _ in 0..<maxContacts {
             d += [0x09, 0x22, 0xA1, 0x02,                                       // Finger, logical
-                  0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Tip Switch
-                  0x75, 0x07, 0x95, 0x01, 0x81, 0x03,                           // padding
-                  0x09, 0x51, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,   // Contact ID
-                  0x05, 0x01, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01,
-                  0x09, 0x30, 0x81, 0x02,                                       // X
+                  0x09, 0x42, 0x09, 0x32, 0x09, 0x47,                           // Tip Switch, In Range, Confidence
+                  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+                  0x75, 0x05, 0x95, 0x01, 0x81, 0x03,                           // padding
+                  0x09, 0x51, 0x15, 0x00, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Contact ID
+                  0x05, 0x01,                                                   // Generic Desktop
+                  0x55, 0x0E, 0x65, 0x11,                                       // Unit Exponent (-2), Unit (cm)
+                  0x15, 0x00, 0x26, 0xFF, 0x7F,                                 // Logical Min 0, Max 32767
+                  0x35, 0x00, 0x46, 0x24, 0x0A,                                 // Physical Min 0, Max 25.96 cm
+                  0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02,               // X
+                  0x46, 0x56, 0x06,                                             // Physical Max 16.22 cm
                   0x09, 0x31, 0x81, 0x02,                                       // Y
+                  0x55, 0x00, 0x65, 0x00,                                       // Reset Unit
                   0x05, 0x0D, 0xC0]
         }
-        d += [0x09, 0x54, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,       // Contact Count
-              0x09, 0x55, 0x25, 0x0A, 0xB1, 0x02,                               // Contact Count Maximum (feature)
+        d += [0x09, 0x54, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Contact Count
+              0x09, 0x55, 0x25, 0x0A, 0xB1, 0x02,                                     // Contact Count Maximum (feature)
               0xC0]
         return d
     }()

@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import CVirtualDisplay
 import Foundation
@@ -9,6 +10,13 @@ final class VirtualDisplay {
     let pixelHeight: Int
 
     var displayID: CGDirectDisplayID { display.displayID }
+
+    var displayUUID: String? {
+        guard let cfUUID = CGDisplayCreateUUIDFromDisplayID(display.displayID)?.takeRetainedValue() else {
+            return nil
+        }
+        return CFUUIDCreateString(nil, cfUUID) as String
+    }
 
     /// - Parameters:
     ///   - pixelWidth/pixelHeight: tablet panel resolution (landscape), e.g. 2560x1600.

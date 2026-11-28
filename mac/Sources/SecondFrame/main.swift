@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let injector = InputInjector()
     var session: Session?
     var hid: VirtualDigitizer?
+    private var activeDisplayUUID: String?
 
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -207,14 +208,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             state.hidActive = false
             state.hidError = ""
         case .virtualHID:
-            if let existing = hid, existing.isActive {
+            if let existing = hid, existing.isActive, existing.displayUUID == activeDisplayUUID {
                 existing.mappingMode = mapping
                 injector.rawSink = { ev, bounds in existing.handle(ev, displayBounds: bounds) }
                 state.hidActive = true
                 state.hidError = ""
                 return
             }
-            if let created = VirtualDigitizer(mappingMode: mapping) {
+            hid?.stop()
+            hid = nil
+            if let created = VirtualDigitizer(mappingMode: mapping, displayUUID: activeDisplayUUID) {
                 hid = created
                 injector.rawSink = { ev, bounds in created.handle(ev, displayBounds: bounds) }
                 state.hidActive = true
@@ -264,6 +267,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.state.hasScreenRecording = false
             self.state.lastActionMessage = "Enable SecondFrame in System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen."
+        }
+        s.onDisplayReady = { [weak self] uuid in
+            guard let self else { return }
+            self.activeDisplayUUID = uuid
+            if self.state.inputMode == .virtualHID {
+                self.applyInputMode(.virtualHID, mapping: self.state.hidMappingMode)
+            }
         }
         s.onConnected = { [weak self] name, deviceId, transport, res in
             guard let self else { return }
