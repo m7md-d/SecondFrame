@@ -50,8 +50,30 @@ PLIST
 
 IDENTITY=${SIGN_IDENTITY:--}
 if [[ "${HID:-0}" == "1" ]]; then
-  [[ -n "${PROFILE:-}" ]] && cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
-  codesign --force --options runtime --entitlements SecondFrame-HID.entitlements -s "$IDENTITY" "$APP"
+  if [[ -z "${PROFILE:-}" ]]; then
+    for candidate in *.provisionprofile; do
+      [[ -f "$candidate" ]] && PROFILE="$candidate" && break
+    done
+  fi
+  if [[ -z "${PROFILE:-}" || ! -f "$PROFILE" ]]; then
+    echo "ERROR: HID=1 requires PROFILE=/path/to/SecondFrame.provisionprofile" >&2
+    exit 1
+  fi
+  cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+
+  # Merge application-identifier & team-identifier from the provisioning profile so AMFI validates the HID entitlement.
+  PROF_PLIST=$(mktemp /tmp/sf-prof.XXXXXX.plist)
+  ENT_PLIST=$(mktemp /tmp/sf-ent.XXXXXX.plist)
+  trap 'rm -f "$PROF_PLIST" "$ENT_PLIST"' EXIT
+  security cms -D -i "$PROFILE" > "$PROF_PLIST" 2>/dev/null
+  cp SecondFrame-HID.entitlements "$ENT_PLIST"
+  APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$PROF_PLIST" 2>/dev/null || true)
+  TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROF_PLIST" 2>/dev/null || true)
+  [[ -n "$APP_ID" ]] && /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $APP_ID" "$ENT_PLIST" 2>/dev/null || true
+  [[ -n "$TEAM_ID" ]] && /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$ENT_PLIST" 2>/dev/null || true
+
+  codesign --force --options runtime --entitlements "$ENT_PLIST" -s "$IDENTITY" "$APP"
+  echo "Signed with Virtual HID entitlement (profile: $(basename "$PROFILE"))"
 else
   codesign --force --options runtime --entitlements SecondFrame.entitlements -s "$IDENTITY" "$APP"
 fi

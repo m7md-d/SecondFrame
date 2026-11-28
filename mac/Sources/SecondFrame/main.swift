@@ -27,11 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.apkAvailable = Self.findAPK() != nil
 
         if options.hidDigitizer {
-            hid = VirtualDigitizer()
-            if let hid {
-                state.hidActive = true
-                injector.rawSink = { ev, bounds in hid.handle(ev, displayBounds: bounds) }
-            }
+            state.inputMode = .virtualHID
+            applyInputMode(.virtualHID, mapping: state.hidMappingMode)
         }
 
         wireStateCallbacks()
@@ -169,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.onChangeCursorReturn = { [weak self] mode in
             self?.injector.cursorReturnMode = mode
         }
+        state.onChangeInputMode = { [weak self] mode, mapping in
+            self?.applyInputMode(mode, mapping: mapping)
+        }
         state.onChangeOverlay = { [weak self] overlay in
             self?.session?.sendOverlayConfig(overlay)
         }
@@ -196,6 +196,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: - Input Mode (CGEvent vs Virtual HID)
+
+    private func applyInputMode(_ mode: InputMode, mapping: HIDMappingMode) {
+        switch mode {
+        case .standard:
+            injector.rawSink = nil
+            hid?.stop()
+            hid = nil
+            state.hidActive = false
+            state.hidError = ""
+        case .virtualHID:
+            if let existing = hid, existing.isActive {
+                existing.mappingMode = mapping
+                injector.rawSink = { ev, bounds in existing.handle(ev, displayBounds: bounds) }
+                state.hidActive = true
+                state.hidError = ""
+                return
+            }
+            if let created = VirtualDigitizer(mappingMode: mapping) {
+                hid = created
+                injector.rawSink = { ev, bounds in created.handle(ev, displayBounds: bounds) }
+                state.hidActive = true
+                state.hidError = ""
+            } else {
+                injector.rawSink = nil
+                state.hidActive = false
+                state.hidError = "Virtual HID unavailable — rebuild with HID=1 and your Apple provisioning profile."
+            }
+        }
+    }
+
     // MARK: - Sessions
 
     private func accept(_ c: FramedConnection) {
@@ -218,6 +249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.state.oneFingerDrag = drag
             self.state.cursorReturnMode = saved.cursorReturnMode
             self.injector.cursorReturnMode = saved.cursorReturnMode
+            let effectiveInputMode: InputMode = self.options.hidDigitizer ? .virtualHID : saved.inputMode
+            self.state.hidMappingMode = saved.hidMappingMode
+            self.state.inputMode = effectiveInputMode
+            self.applyInputMode(effectiveInputMode, mapping: saved.hidMappingMode)
             self.state.overlayConfig = saved.overlay
             return (saved.customName, merged, drag, saved.overlay)
         }

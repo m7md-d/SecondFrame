@@ -19,13 +19,18 @@ final class VirtualDigitizer {
     private var touchDevice: HIDVirtualDevice?
     private var penDevice: HIDVirtualDevice?
     private let continuation: AsyncStream<(Bool, Data)>.Continuation
-    private let mapDesktop = ProcessInfo.processInfo.environment["SF_HID_MAP"] == "desktop"
+    var mappingMode: HIDMappingMode
     private(set) var isActive = false
 
     static let maxContacts = 10
 
-    init?() {
+    init?(mappingMode: HIDMappingMode = .display) {
         guard #available(macOS 15, *) else { return nil }
+        if ProcessInfo.processInfo.environment["SF_HID_MAP"] == "desktop" {
+            self.mappingMode = .desktop
+        } else {
+            self.mappingMode = mappingMode
+        }
         let (stream, cont) = AsyncStream<(Bool, Data)>.makeStream(bufferingPolicy: .bufferingNewest(256))
         continuation = cont
 
@@ -56,7 +61,15 @@ final class VirtualDigitizer {
                     Log.info("HID digitizer: dispatch failed: \(error)")
                 }
             }
+            Log.info("HID digitizer: stopped")
         }
+    }
+
+    func stop() {
+        isActive = false
+        continuation.finish()
+        touchDevice = nil
+        penDevice = nil
     }
 
     /// Returns true if the event was consumed.
@@ -72,7 +85,7 @@ final class VirtualDigitizer {
 
     private func map(_ p: InputPointer, _ b: CGRect) -> (UInt16, UInt16) {
         var x = min(max(p.x, 0), 1), y = min(max(p.y, 0), 1)
-        if mapDesktop {
+        if mappingMode == .desktop {
             let all = NSScreenUnion.globalBounds()
             x = (b.minX + x * b.width - all.minX) / all.width
             y = (b.minY + y * b.height - all.minY) / all.height

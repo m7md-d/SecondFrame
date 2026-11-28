@@ -33,6 +33,18 @@ enum ResolutionPreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum InputMode: String, Codable, CaseIterable, Identifiable {
+    case standard = "Standard Gestures (CGEvent)"
+    case virtualHID = "Native Apple Touch (Virtual HID)"
+    var id: String { rawValue }
+}
+
+enum HIDMappingMode: String, Codable, CaseIterable, Identifiable {
+    case display = "Virtual Display (0–1)"
+    case desktop = "Full Desktop Bounds"
+    var id: String { rawValue }
+}
+
 struct USBDevice: Identifiable, Equatable {
     var serial: String
     var model: String
@@ -62,12 +74,15 @@ struct SavedDevice: Codable, Identifiable, Equatable {
     var codec: String = "hevc"
     var touchDrag: String = "mouse"
     var cursorReturnMode: InputInjector.CursorReturnMode = .otherDisplays
+    var inputMode: InputMode = .standard
+    var hidMappingMode: HIDMappingMode = .display
     var overlay: OverlayConfig = OverlayConfig()
     var lastConnected: Date? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, deviceId, customName, hardwareName, connectionMode, hostAddress, adbSerial,
-             resolutionPreset, fpsOverride, bitrateMbps, codec, touchDrag, cursorReturnMode, overlay, lastConnected
+             resolutionPreset, fpsOverride, bitrateMbps, codec, touchDrag, cursorReturnMode,
+             inputMode, hidMappingMode, overlay, lastConnected
     }
 
     init(id: UUID = UUID(), deviceId: String? = nil, customName: String = "My Tablet", hardwareName: String = "",
@@ -75,11 +90,13 @@ struct SavedDevice: Codable, Identifiable, Equatable {
          resolutionPreset: ResolutionPreset = .auto, fpsOverride: Int = 0, bitrateMbps: Int = 0,
          codec: String = "hevc", touchDrag: String = "mouse",
          cursorReturnMode: InputInjector.CursorReturnMode = .otherDisplays,
+         inputMode: InputMode = .standard, hidMappingMode: HIDMappingMode = .display,
          overlay: OverlayConfig = OverlayConfig(), lastConnected: Date? = nil) {
         self.id = id; self.deviceId = deviceId; self.customName = customName; self.hardwareName = hardwareName
         self.connectionMode = connectionMode; self.hostAddress = hostAddress; self.adbSerial = adbSerial
         self.resolutionPreset = resolutionPreset; self.fpsOverride = fpsOverride; self.bitrateMbps = bitrateMbps
         self.codec = codec; self.touchDrag = touchDrag; self.cursorReturnMode = cursorReturnMode
+        self.inputMode = inputMode; self.hidMappingMode = hidMappingMode
         self.overlay = overlay; self.lastConnected = lastConnected
     }
 
@@ -98,6 +115,8 @@ struct SavedDevice: Codable, Identifiable, Equatable {
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "hevc"
         touchDrag = try c.decodeIfPresent(String.self, forKey: .touchDrag) ?? "mouse"
         cursorReturnMode = try c.decodeIfPresent(InputInjector.CursorReturnMode.self, forKey: .cursorReturnMode) ?? .otherDisplays
+        inputMode = try c.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .standard
+        hidMappingMode = try c.decodeIfPresent(HIDMappingMode.self, forKey: .hidMappingMode) ?? .display
         overlay = try c.decodeIfPresent(OverlayConfig.self, forKey: .overlay) ?? OverlayConfig()
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
     }
@@ -158,9 +177,28 @@ final class AppState: ObservableObject {
             }
         }
     }
+    @Published var inputMode: InputMode = .standard {
+        didSet {
+            onChangeInputMode?(inputMode, hidMappingMode)
+            if let activeId = activeDeviceId, let idx = devices.firstIndex(where: { $0.deviceId == activeId }),
+               devices[idx].inputMode != inputMode {
+                devices[idx].inputMode = inputMode
+            }
+        }
+    }
+    @Published var hidMappingMode: HIDMappingMode = .display {
+        didSet {
+            onChangeInputMode?(inputMode, hidMappingMode)
+            if let activeId = activeDeviceId, let idx = devices.firstIndex(where: { $0.deviceId == activeId }),
+               devices[idx].hidMappingMode != hidMappingMode {
+                devices[idx].hidMappingMode = hidMappingMode
+            }
+        }
+    }
     @Published var hasScreenRecording = CGPreflightScreenCaptureAccess()
     @Published var hasAccessibility = AXIsProcessTrusted()
     @Published var hidActive = false
+    @Published var hidError = ""
     @Published var lastActionMessage = ""
 
     // Callbacks wired by AppDelegate
@@ -177,6 +215,7 @@ final class AppState: ObservableObject {
     var onOpenMainWindow: (() -> Void)?
     var onChangeDragMode: ((InputInjector.OneFingerDrag) -> Void)?
     var onChangeCursorReturn: ((InputInjector.CursorReturnMode) -> Void)?
+    var onChangeInputMode: ((InputMode, HIDMappingMode) -> Void)?
     var onChangeOverlay: ((OverlayConfig) -> Void)?
     var onRequestScreenRecording: (() -> Void)?
     var onRequestAccessibility: (() -> Void)?
@@ -240,6 +279,8 @@ final class AppState: ObservableObject {
         if isConnected, let activeId = activeDeviceId, device.deviceId == activeId {
             oneFingerDrag = InputInjector.OneFingerDrag(rawValue: device.touchDrag) ?? .mouse
             if cursorReturnMode != device.cursorReturnMode { cursorReturnMode = device.cursorReturnMode }
+            if hidMappingMode != device.hidMappingMode { hidMappingMode = device.hidMappingMode }
+            if inputMode != device.inputMode { inputMode = device.inputMode }
             if overlayConfig != device.overlay { overlayConfig = device.overlay }
         }
     }

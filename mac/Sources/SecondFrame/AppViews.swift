@@ -517,18 +517,41 @@ private struct DeviceDetailView: View {
                 }
 
                 Section("Touch & Stylus Input") {
-                    Picker("One-Finger Drag", selection: $draft.touchDrag) {
-                        Text("Mouse Drag (select & move windows)").tag("mouse")
-                        Text("Scroll").tag("scroll")
-                    }
-                    Picker("Return Cursor After Touch", selection: $draft.cursorReturnMode) {
-                        ForEach(InputInjector.CursorReturnMode.allCases) { mode in
+                    Picker("Input Engine", selection: $draft.inputMode) {
+                        ForEach(InputMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
-                    LabeledContent("Virtual HID Digitizer") {
-                        Text(state.hidActive ? "Active" : "Standard CGEvent")
-                            .foregroundColor(state.hidActive ? .green : .secondary)
+
+                    if draft.inputMode == .virtualHID {
+                        Picker("HID Coordinate Map", selection: $draft.hidMappingMode) {
+                            ForEach(HIDMappingMode.allCases) { map in
+                                Text(map.rawValue).tag(map)
+                            }
+                        }
+                        LabeledContent("Virtual HID Status") {
+                            if state.hidActive {
+                                Label("Active (Touch Screen + Pen)", systemImage: "checkmark.circle.fill")
+                                    .foregroundColor(.green)
+                            } else if !state.hidError.isEmpty {
+                                Label(state.hidError, systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                    .font(.caption)
+                            } else {
+                                Text("Will activate on connect")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    } else {
+                        Picker("One-Finger Drag", selection: $draft.touchDrag) {
+                            Text("Mouse Drag (select & move windows)").tag("mouse")
+                            Text("Scroll").tag("scroll")
+                        }
+                        Picker("Return Cursor After Touch", selection: $draft.cursorReturnMode) {
+                            ForEach(InputInjector.CursorReturnMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
                     }
                 }
 
@@ -732,32 +755,58 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
-            // Quick touch mode toggle
+            // Quick input engine switcher
             HStack {
-                Text("1-Finger Drag")
+                Text("Touch Engine")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
-                Picker("", selection: $state.oneFingerDrag) {
-                    Text("Mouse").tag(InputInjector.OneFingerDrag.mouse)
-                    Text("Scroll").tag(InputInjector.OneFingerDrag.scroll)
+                Picker("", selection: $state.inputMode) {
+                    Text("CGEvent").tag(InputMode.standard)
+                    Text("Apple HID").tag(InputMode.virtualHID)
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 140)
+                .frame(width: 150)
             }
 
-            HStack {
-                Text("Return Cursor")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: $state.cursorReturnMode) {
-                    Text("Off").tag(InputInjector.CursorReturnMode.off)
-                    Text("Other").tag(InputInjector.CursorReturnMode.otherDisplays)
-                    Text("Always").tag(InputInjector.CursorReturnMode.always)
+            if state.inputMode == .virtualHID {
+                HStack(spacing: 6) {
+                    Image(systemName: state.hidActive ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(state.hidActive ? .green : .orange)
+                        .font(.caption)
+                    Text(state.hidActive ? "Virtual HID Touch + Pen active" : (state.hidError.isEmpty ? "HID ready" : state.hidError))
+                        .font(.caption2)
+                        .foregroundColor(state.hidActive ? .secondary : .orange)
+                        .lineLimit(2)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 170)
+            } else {
+                // Quick touch mode toggle
+                HStack {
+                    Text("1-Finger Drag")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Picker("", selection: $state.oneFingerDrag) {
+                        Text("Mouse").tag(InputInjector.OneFingerDrag.mouse)
+                        Text("Scroll").tag(InputInjector.OneFingerDrag.scroll)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 140)
+                }
+
+                HStack {
+                    Text("Return Cursor")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Picker("", selection: $state.cursorReturnMode) {
+                        Text("Off").tag(InputInjector.CursorReturnMode.off)
+                        Text("Other").tag(InputInjector.CursorReturnMode.otherDisplays)
+                        Text("Always").tag(InputInjector.CursorReturnMode.always)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                }
             }
 
             // Quick stats overlay toggle + metric chips
